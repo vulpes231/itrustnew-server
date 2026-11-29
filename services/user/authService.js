@@ -19,7 +19,7 @@ const Usersetting = require("../../models/Usersetting");
 async function registerService(userData) {
   const { firstname, lastname, username, email, password } = userData;
 
-  console.log("service-data-recived", userData);
+  // console.log("service-data-recived", userData);
 
   if (!firstname || !lastname) {
     throw new CustomError("Fullname required!", 400);
@@ -152,16 +152,6 @@ async function registerService(userData) {
         trackerError.message,
       );
     }
-
-    // queueService
-    //   .sendToQueue("email_queue", {
-    //     type: "VERIFICATION_EMAIL",
-    //     to: email,
-    //     subject: "Confirm Your Email",
-    //   })
-    //   .catch((error) => {
-    //     console.error("Failed to queue verification email:", error);
-    //   });
 
     return {
       accessToken: result.accessToken,
@@ -336,8 +326,10 @@ async function loginService(loginData) {
     throw new CustomError("Email and password required!", 400);
   }
 
+  const formattedEmail = email.trim().toLowerCase();
+
   try {
-    const user = await User.findOne({ "contactInfo.email": email });
+    const user = await User.findOne({ "contactInfo.email": formattedEmail });
 
     if (!user) {
       throw new CustomError("User does not exist!", 404);

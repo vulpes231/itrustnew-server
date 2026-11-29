@@ -42,6 +42,14 @@ const walletSchema = new Schema(
       type: Number,
       default: 0,
     },
+    isLocked: {
+      type: Boolean,
+      default: false,
+    },
+    lockedMessage: {
+      type: String,
+      default: "Account locked. Contact support for more information.",
+    },
   },
   { timestamps: true },
 );

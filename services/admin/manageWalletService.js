@@ -74,6 +74,30 @@ class ManageWalletService {
       await session.endSession();
     }
   }
+
+  async updateWalletLock(formData) {
+    const { isLocked, walletId, message } = formData;
+    if (!walletId || !isLocked)
+      throw new CustomError("Wallet ID required!", 400);
+    try {
+      const wallet = await Wallet.findById(walletId);
+      if (!wallet) throw new CustomError("Wallet not found!", 404);
+
+      if (isLocked) wallet.isLocked = isLocked;
+      if (message) wallet.lockedMessage = message;
+      await wallet.save();
+
+      return { success: true, isLocked: wallet.isLocked };
+    } catch (error) {
+      if (error instanceof CustomError) {
+        throw error;
+      }
+      throw new CustomError(
+        error.message || "Unable to perform operation",
+        error.statusCode || 500,
+      );
+    }
+  }
 }
 
 module.exports = new ManageWalletService();

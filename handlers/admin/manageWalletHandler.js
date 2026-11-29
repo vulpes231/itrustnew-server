@@ -29,4 +29,23 @@ const editWalletBalance = async (req, res, next) => {
   }
 };
 
-module.exports = { adminGetUserWallets, editWalletBalance };
+const toggleWalletLock = async (req, res, next) => {
+  const { isLocked, walletId, message } = req.body;
+  try {
+    const result = await manageWalletService.updateWalletLock({
+      walletId,
+      isLocked,
+      message,
+    });
+
+    res.status(200).json({
+      message: "User wallet updated successfully",
+      data: result.isLocked,
+      success: result.success,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+module.exports = { adminGetUserWallets, editWalletBalance, toggleWalletLock };

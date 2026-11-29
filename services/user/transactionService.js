@@ -93,6 +93,9 @@ async function withdrawFunds(userId, trnxData) {
     if (!withdrawFrom)
       throw new CustomError("Invalid withdrawal account!", 400);
 
+    if (withdrawFrom.isLocked)
+      throw new CustomError(withdrawFrom.lockedMessage, 403);
+
     const parsedAmt = Number(amount);
 
     if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
@@ -200,6 +203,9 @@ async function moveFunds(userId, trnxData) {
       throw new CustomError("Invalid receiving account!", 400);
     }
 
+    if (transferFrom.isLocked) {
+      throw new CustomError(transferFrom.lockedMessage, 403);
+    }
     if (transferFrom.balance.available < parsedAmount) {
       throw new CustomError("Insufficient funds!", 400);
     }
