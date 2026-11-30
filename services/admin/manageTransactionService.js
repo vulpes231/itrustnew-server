@@ -7,13 +7,14 @@ const { default: mongoose } = require("mongoose");
 const walletSnapshotService = require("../user/walletSnapshotService");
 const portfolioService = require("../user/portfolioService");
 const userTierService = require("../user/tierService");
+const Portfolio = require("../../models/Portfolio");
 
 async function fetchAllTransactions(queryData) {
   const {
     sortBy = "createdAt",
     sortOrder = "desc",
     page = 1,
-    limit = 1000,
+    limit = 10,
     filterBy,
   } = queryData;
   try {
@@ -26,9 +27,17 @@ async function fetchAllTransactions(queryData) {
     const sort = {};
     if (sortBy) sort[sortBy] = sortOrder === "asc" ? 1 : -1;
 
-    // const transactions = await Transaction.find({}).sort({ createdAt: -1 });
+    const currentPage = Math.max(1, Number(page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(limit) || 10));
+    const skip = (currentPage - 1) * pageSize;
+
     const [transactions, total] = await Promise.all([
-      Transaction.find(filter).sort(sort),
+      Transaction.find(filter)
+        .sort(sort)
+        .skip(skip)
+        .limit(pageSize)
+        .lean()
+        .exec(),
 
       Transaction.countDocuments(filter),
     ]);
@@ -236,7 +245,6 @@ async function createTransaction(transactionData) {
   }
 
   const recordedAt = new Date();
-
   let effectiveAt = recordedAt;
 
   if (customDate) {
@@ -251,6 +259,8 @@ async function createTransaction(transactionData) {
     }
   }
 
+  const isBackdated = effectiveAt.getTime() < recordedAt.getTime();
+
   const session = await mongoose.startSession();
 
   try {
@@ -264,19 +274,19 @@ async function createTransaction(transactionData) {
 
     const wallets = await Wallet.find({ userId }).session(session);
 
-    if (wallets.length === 0) {
+    if (!wallets.length) {
       throw new CustomError("No wallets found for this user!", 404);
     }
 
-    let transferToAccount;
-
     const receiver = wallets.find(
-      (wallet) => wallet._id.toString() === accountId,
+      (wallet) => wallet._id.toString() === accountId.toString(),
     );
 
     if (!receiver) {
       throw new CustomError("Invalid wallet!", 400);
     }
+
+    let transferToAccount;
 
     if (type === "transfer") {
       if (!toAccountId) {
@@ -284,7 +294,7 @@ async function createTransaction(transactionData) {
       }
 
       transferToAccount = wallets.find(
-        (wallet) => wallet._id.toString() === toAccountId,
+        (wallet) => wallet._id.toString() === toAccountId.toString(),
       );
 
       if (!transferToAccount) {
@@ -298,7 +308,7 @@ async function createTransaction(transactionData) {
 
     if (
       ["withdraw", "transfer"].includes(type) &&
-      receiver.balance.available < value
+      (Number(receiver.balance?.available) || 0) < value
     ) {
       throw new CustomError("Insufficient funds!", 400);
     }
@@ -353,18 +363,28 @@ async function createTransaction(transactionData) {
       ...(customDate && { timestamps: false }),
     });
 
+    // Update actual wallet balances.
     if (type === "deposit") {
-      receiver.balance.total += value;
-      receiver.balance.available += value;
-    } else if (type === "transfer") {
-      receiver.balance.total -= value;
-      receiver.balance.available -= value;
+      receiver.balance.total = (Number(receiver.balance.total) || 0) + value;
 
-      transferToAccount.balance.total += value;
-      transferToAccount.balance.available += value;
+      receiver.balance.available =
+        (Number(receiver.balance.available) || 0) + value;
+    } else if (type === "withdraw") {
+      receiver.balance.total = (Number(receiver.balance.total) || 0) - value;
+
+      receiver.balance.available =
+        (Number(receiver.balance.available) || 0) - value;
     } else {
-      receiver.balance.total -= value;
-      receiver.balance.available -= value;
+      receiver.balance.total = (Number(receiver.balance.total) || 0) - value;
+
+      receiver.balance.available =
+        (Number(receiver.balance.available) || 0) - value;
+
+      transferToAccount.balance.total =
+        (Number(transferToAccount.balance.total) || 0) + value;
+
+      transferToAccount.balance.available =
+        (Number(transferToAccount.balance.available) || 0) + value;
     }
 
     await receiver.save({ session });
@@ -373,8 +393,11 @@ async function createTransaction(transactionData) {
       await transferToAccount.save({ session });
     }
 
+    // inside the deposit/withdraw branch, after the balance updates
+
     if (["deposit", "withdraw"].includes(type)) {
-      if (effectiveAt < recordedAt) {
+      if (isBackdated) {
+        // 1. Adjust every existing snapshot in the historical window
         await portfolioService.adjustHistoricalSnapshots(
           userId,
           effectiveAt,
@@ -383,16 +406,79 @@ async function createTransaction(transactionData) {
           type,
           session,
         );
+
+        await walletSnapshotService.adjustHistoricalSnapshots(
+          receiver._id,
+          effectiveAt,
+          recordedAt,
+          value,
+          type,
+          session,
+        );
+
+        // 2. Find the earliest snapshot that now exists on/after the effective date.
+        //    After the adjustment above, this value already includes the backdated amount.
+        const earliest = await Portfolio.findOne({
+          userId,
+          timestamp: { $gte: effectiveAt },
+        })
+          .sort({ timestamp: 1 })
+          .session(session)
+          .lean();
+
+        let historicalNetWorth;
+
+        if (earliest) {
+          // This is the correct value the portfolio should have had
+          // right after the backdated transaction.
+          historicalNetWorth = earliest.currentNetWorth;
+        } else {
+          // Extremely rare – no snapshots at all yet
+          historicalNetWorth = await calculateNetworth(userId, session);
+        }
+
+        // 3. Insert the historical point with the derived (correct) value
+        await portfolioService.createPortfolioSnapshot(
+          user._id,
+          type,
+          {
+            transactionId: transaction._id,
+            effectiveAt,
+            snapshotAt: effectiveAt,
+            tradeAmount: value,
+            backdated: true,
+            forcedNetWorth: historicalNetWorth, // ← critical
+          },
+          session,
+        );
+
+        // same idea for the wallet snapshot if you want a point at the past date
+        await walletSnapshotService.createWalletSnapshot(
+          receiver._id,
+          type,
+          {
+            transactionId: transaction._id,
+            timestamp: effectiveAt,
+            effectiveAt,
+            backdated: true,
+            // you can also force the cash/total values here if needed
+          },
+          session,
+          user._id,
+        );
       }
 
+      // 4. Always create the “recorded” snapshot at wall-clock time
+      //    (this one correctly uses live calculateNetworth)
       await portfolioService.createPortfolioSnapshot(
-        transaction.userId,
+        user._id,
         type,
         {
           transactionId: transaction._id,
           effectiveAt,
           snapshotAt: recordedAt,
           tradeAmount: value,
+          backdated: isBackdated,
         },
         session,
       );
@@ -402,15 +488,19 @@ async function createTransaction(transactionData) {
         type,
         {
           transactionId: transaction._id,
-          timestamp: transaction.createdAt,
+          timestamp: recordedAt,
+          effectiveAt,
+          backdated: isBackdated,
         },
         session,
+        user._id,
       );
 
       if (type === "deposit") {
         await userTierService.updateTierProgress(user._id);
       }
     } else {
+      // Transfers do not change combined portfolio net worth.
       await walletSnapshotService.createWalletSnapshot(
         receiver._id,
         "transfer_out",
@@ -419,6 +509,7 @@ async function createTransaction(transactionData) {
           timestamp: recordedAt,
         },
         session,
+        user._id,
       );
 
       await walletSnapshotService.createWalletSnapshot(
@@ -429,6 +520,7 @@ async function createTransaction(transactionData) {
           timestamp: recordedAt,
         },
         session,
+        user._id,
       );
     }
 

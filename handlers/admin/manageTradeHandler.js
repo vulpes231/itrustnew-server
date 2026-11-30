@@ -58,14 +58,31 @@ const getTradeInfo = async (req, res, next) => {
 };
 
 const getAllTrades = async (req, res, next) => {
-  const sortBy = req.query.sortBy || "createdAt";
-  const filterBy = req.query.filterBy;
-  const queryData = { sortBy, filterBy };
+  const {
+    status,
+    assetType,
+    sortBy = "createdAt",
+    sortOrder = "desc",
+    page = 1,
+    limit = 10,
+    search = "",
+  } = req.query;
+
   try {
-    const { trades } = await tradeService.getAllTrades(queryData);
+    const { trades, pagination } = await tradeService.getAllTrades({
+      status,
+      assetType,
+      sortBy,
+      sortOrder,
+      page,
+      limit,
+      search,
+    });
+
     res.status(200).json({
       message: "Trades fetched successfully.",
       data: trades,
+      pagination,
       success: true,
     });
   } catch (error) {

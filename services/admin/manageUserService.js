@@ -52,70 +52,96 @@ async function diagnoseUserQuery() {
 }
 
 async function fetchAllUsers(queryData = {}) {
-  const startedAt = Date.now();
-
-  const { sortBy = "createdAt", sortOrder = "desc", filterBy } = queryData;
+  const {
+    page = 1,
+    limit = 10,
+    sortBy = "createdAt",
+    sortOrder = "desc",
+    search = "",
+    filterBy = {},
+  } = queryData;
 
   try {
+    const currentPage = Math.max(1, Number(page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(limit) || 10));
+    const skip = (currentPage - 1) * pageSize;
+
     const filter = {};
 
     if (filterBy && typeof filterBy === "object") {
       Object.assign(filter, filterBy);
     }
 
-    const sort = {};
-    if (sortBy) {
-      sort[sortBy] = sortOrder === "asc" ? 1 : -1;
+    if (search.trim()) {
+      const searchRegex = new RegExp(
+        search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i",
+      );
+
+      filter.$or = [
+        { "personalInfo.firstName": searchRegex },
+        { "personalInfo.lastName": searchRegex },
+        { "personalInfo.username": searchRegex },
+        { "contactInfo.email": searchRegex },
+        { "contactInfo.phone": searchRegex },
+      ];
     }
 
-    // const fields = [
-    //   "personalInfo.firstName",
-    //   "personalInfo.lastName",
-    //   "personalInfo.username",
-    //   "contactInfo.email",
-    //   "contactInfo.phone",
-    //   "contactInfo.country",
-    //   "accountStatus.status",
-    //   "accountStatus.emailVerified",
-    //   "role",
-    //   "createdAt",
-    // ].join(" ");
+    const allowedSortFields = [
+      "createdAt",
+      "personalInfo.firstName",
+      "personalInfo.lastName",
+      "contactInfo.email",
+      "role",
+    ];
 
-    // diagnoseUserQuery().catch(console.error);
+    const safeSortBy = allowedSortFields.includes(sortBy)
+      ? sortBy
+      : "createdAt";
 
-    const users = await User.find(filter)
-      .select(
-        [
-          "personalInfo.firstName",
-          "personalInfo.lastName",
-          "personalInfo.username",
-          "contactInfo.email",
-          "contactInfo.phone",
-          "contactInfo.country",
-          "accountStatus.status",
-          "accountStatus.emailVerified",
-          "role",
-          "createdAt",
-        ].join(" "),
-      )
-      .sort(sort)
-      .lean();
+    const sort = {
+      [safeSortBy]: sortOrder === "asc" ? 1 : -1,
+      _id: sortOrder === "asc" ? 1 : -1,
+    };
 
-    // console.timeEnd("A: find users");
+    const [users, totalItems] = await Promise.all([
+      User.find(filter)
+        .select(
+          [
+            "personalInfo.firstName",
+            "personalInfo.lastName",
+            "personalInfo.username",
+            "contactInfo.email",
+            "contactInfo.phone",
+            "contactInfo.country",
+            "accountStatus.status",
+            "accountStatus.emailVerified",
+            "role",
+            "createdAt",
+          ].join(" "),
+        )
+        .sort(sort)
+        .skip(skip)
+        .limit(pageSize)
+        .lean(),
 
-    // console.time("B: count users");
+      User.countDocuments(filter),
+    ]);
 
-    const totalUser = await User.countDocuments(filter);
-
-    // console.timeEnd("B: count users");
-
-    // console.log("Users returned:", users.length);
-    // console.log("Total service time:", Date.now() - startedAt, "ms");
-
-    return { users, totalUser };
+    return {
+      users,
+      pagination: {
+        currentPage,
+        pageSize,
+        totalItems,
+        totalPages: Math.ceil(totalItems / pageSize),
+        hasNextPage: currentPage < Math.ceil(totalItems / pageSize),
+        hasPreviousPage: currentPage > 1,
+      },
+    };
   } catch (error) {
     console.error("fetchAllUsers failed:", error);
-    throw new CustomError(error.message, error.statusCode);
+    throw new CustomError(error.message, error.statusCode || 500);
   }
 }
 

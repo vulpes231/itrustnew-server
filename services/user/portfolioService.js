@@ -1,58 +1,44 @@
 const PortfolioSnapshot = require("../../models/Portfolio");
-const Position = require("../../models/Position");
-const User = require("../../models/User");
-const Wallet = require("../../models/Wallet");
-const { getPositionValue } = require("../../utils/utils");
+const { calculateNetworth } = require("./walletService");
 
 class PortfolioService {
   async createPortfolioSnapshot(userId, reason, metadata = {}, session = null) {
-    const user = await User.findById(userId).session(session).lean();
+    const currentNetWorth =
+      metadata.forcedNetWorth != null
+        ? Number(metadata.forcedNetWorth)
+        : await calculateNetworth(userId, session);
 
-    if (!user) {
-      throw new Error(`User not found: ${userId}`);
+    if (!Number.isFinite(Number(currentNetWorth))) {
+      throw new Error(`Invalid portfolio value for user ${userId}`);
     }
 
-    const savingsAccts = user.savingsAccounts || [];
+    const snapshotTimestamp = metadata.snapshotAt
+      ? new Date(metadata.snapshotAt)
+      : new Date();
 
-    const wallets = await Wallet.find({ userId }).session(session).lean();
+    if (Number.isNaN(snapshotTimestamp.getTime())) {
+      throw new Error("Invalid portfolio snapshot timestamp");
+    }
 
-    const positions = await Position.find({
+    const existing = await PortfolioSnapshot.findOne({
       userId,
-      status: "open",
-    })
-      .session(session)
-      .lean();
+      timestamp: snapshotTimestamp,
+    }).session(session);
 
-    // Cash held in wallets (not including position value).
-    const totalCashValue = wallets.reduce(
-      (sum, wallet) => sum + (Number(wallet.balance?.total) || 0),
-      0,
-    );
-
-    // Current market value of open positions, including bonus.
-    const totalPositionValue = positions.reduce(
-      (sum, position) =>
-        sum + (Number(position.performance?.currentValue) || 0),
-      0,
-    );
-
-    const savingsAccountValue = savingsAccts.reduce(
-      (sum, account) => sum + (Number(account.balance?.total) || 0),
-      0,
-    );
-
-    // Gross portfolio value before subtracting any outstanding margin debt.
-    const currentNetWorth =
-      totalCashValue + totalPositionValue + savingsAccountValue;
-
-    const snapshotTimestamp = metadata.snapshotAt || new Date();
+    if (existing) {
+      existing.currentNetWorth = Number(currentNetWorth);
+      existing.reason = reason;
+      existing.metadata = { ...existing.metadata, ...metadata };
+      await existing.save({ session });
+      return existing;
+    }
 
     const [snapshot] = await PortfolioSnapshot.create(
       [
         {
           userId,
           timestamp: snapshotTimestamp,
-          currentNetWorth,
+          currentNetWorth: Number(currentNetWorth),
           reason,
           metadata,
         },
@@ -86,12 +72,23 @@ class PortfolioService {
       throw new Error("Invalid transaction amount");
     }
 
+    const effectiveDate = new Date(effectiveAt);
+    const recordedDate = new Date(recordedAt);
+
+    if (
+      Number.isNaN(effectiveDate.getTime()) ||
+      Number.isNaN(recordedDate.getTime()) ||
+      effectiveDate >= recordedDate
+    ) {
+      throw new Error("Invalid historical adjustment dates");
+    }
+
     const result = await PortfolioSnapshot.updateMany(
       {
         userId,
         timestamp: {
-          $gte: new Date(effectiveAt),
-          $lt: new Date(recordedAt),
+          $gte: effectiveDate,
+          $lt: recordedDate,
         },
       },
       {
@@ -136,15 +133,16 @@ class PortfolioService {
   }
 
   async getDashboardSnapshot(userId, timeframe = "all") {
+    const now = new Date();
     const startDate = this.getStartDate(timeframe);
 
-    const query = { userId };
-
-    if (startDate) {
-      query.timestamp = {
-        $gte: startDate,
-      };
-    }
+    const query = {
+      userId,
+      timestamp: {
+        $lte: now,
+        ...(startDate && { $gte: startDate }),
+      },
+    };
 
     const snapshots = await PortfolioSnapshot.find(query)
       .sort({ timestamp: 1 })
@@ -153,7 +151,7 @@ class PortfolioService {
 
     return snapshots.map((snapshot) => ({
       x: snapshot.timestamp,
-      y: snapshot.currentNetWorth,
+      y: Number(snapshot.currentNetWorth) || 0,
       reason: snapshot.reason,
     }));
   }

@@ -2,10 +2,12 @@ const Position = require("../../models/Position");
 const User = require("../../models/User");
 const Wallet = require("../../models/Wallet");
 const WalletSnapshot = require("../../models/WalletSnapshot");
+
 const {
   getPositionValue,
   getPositionUnrealizedPnL,
 } = require("../../utils/utils");
+
 const { fetchPortfolioAccounts } = require("./walletService");
 
 class WalletSnapshotService {
@@ -24,9 +26,9 @@ class WalletSnapshotService {
       if (!user) {
         throw new Error(`User not found: ${userId}`);
       }
-      const savingsAccts = user.savingsAccounts || [];
-      wallet = savingsAccts.find(
-        (wallet) => wallet._id.toString() === walletId.toString(),
+
+      wallet = (user.savingsAccounts || []).find(
+        (account) => account._id.toString() === walletId.toString(),
       );
     } else {
       wallet = await Wallet.findById(walletId).session(session).lean();
@@ -60,19 +62,41 @@ class WalletSnapshotService {
       0,
     );
 
-    const marginDebt = positions.reduce(
-      (sum, position) => sum + (Number(position.marginDebt) || 0),
-      0,
-    );
-
-    const totalValue = cashValue + positionValue; //-marginDebt;
+    const totalValue = cashValue + positionValue;
 
     const finalUserId = wallet.userId || userId;
+
     if (!finalUserId) {
       throw new Error(`Could not determine userId for wallet ${walletId}`);
     }
 
-    const snapshot = await WalletSnapshot.create(
+    const snapshotAt = metadata.timestamp
+      ? new Date(metadata.timestamp)
+      : new Date();
+
+    if (Number.isNaN(snapshotAt.getTime())) {
+      throw new Error("Invalid wallet snapshot timestamp");
+    }
+
+    // Prevent duplicate snapshots at the exact same timestamp
+    const existing = await WalletSnapshot.findOne({
+      walletId: wallet._id,
+      snapshotAt,
+    }).session(session);
+
+    if (existing) {
+      existing.cashValue = cashValue;
+      existing.positionValue = positionValue;
+      existing.totalValue = totalValue;
+      existing.totalInvested = totalInvested;
+      existing.unrealizedPnL = unrealizedPnL;
+      existing.source = source;
+      existing.metadata = { ...existing.metadata, ...metadata };
+      await existing.save({ session });
+      return existing;
+    }
+
+    const [snapshot] = await WalletSnapshot.create(
       [
         {
           userId: finalUserId,
@@ -85,13 +109,60 @@ class WalletSnapshotService {
           unrealizedPnL,
           source,
           metadata,
-          snapshotAt: new Date(),
+          snapshotAt,
         },
       ],
       { session },
     );
 
-    return snapshot[0];
+    return snapshot;
+  }
+
+  // Adjust existing wallet snapshots affected by a backdated transaction.
+  async adjustHistoricalSnapshots(
+    walletId,
+    effectiveAt,
+    recordedAt,
+    amount,
+    type,
+    session = null,
+  ) {
+    const adjustment =
+      type === "deposit"
+        ? Math.abs(Number(amount))
+        : type === "withdraw"
+          ? -Math.abs(Number(amount))
+          : null;
+
+    if (adjustment === null) {
+      throw new Error("Unsupported transaction type");
+    }
+
+    if (!Number.isFinite(adjustment) || adjustment === 0) {
+      throw new Error("Invalid transaction amount");
+    }
+
+    const result = await WalletSnapshot.updateMany(
+      {
+        walletId,
+        snapshotAt: {
+          $gte: new Date(effectiveAt),
+          $lt: new Date(recordedAt),
+        },
+      },
+      {
+        $inc: {
+          cashValue: adjustment,
+          totalValue: adjustment,
+        },
+      },
+      { session },
+    );
+
+    return {
+      adjustment,
+      modifiedCount: result.modifiedCount,
+    };
   }
 
   getStartDate(timeframe) {
@@ -130,9 +201,7 @@ class WalletSnapshotService {
     };
 
     if (startDate) {
-      query.snapshotAt = {
-        $gte: startDate,
-      };
+      query.snapshotAt = { $gte: startDate };
     }
 
     const snapshots = await WalletSnapshot.find(query)
@@ -141,7 +210,7 @@ class WalletSnapshotService {
 
     return snapshots.map((snapshot) => ({
       x: snapshot.snapshotAt,
-      y: snapshot.totalValue,
+      y: Number(snapshot.totalValue) || 0,
       reason: snapshot.source,
     }));
   }
@@ -149,58 +218,12 @@ class WalletSnapshotService {
   async getAllSnapshot(userId, timeframe = "all") {
     const startDate = this.getStartDate(timeframe);
 
-    const query = {
+    const cashAccount = await Wallet.findOne({
       userId,
-    };
+      slug: "cash",
+    }).lean();
 
-    if (startDate) {
-      query.snapshotAt = {
-        $gte: startDate,
-      };
-    }
-
-    const cashAccount = await Wallet.findOne({ userId, slug: "cash" });
-
-    const allSnapshots = await WalletSnapshot.find(query)
-      .sort({ snapshotAt: 1 })
-      .lean();
-
-    const snapshots = allSnapshots.filter(
-      (snap) => snap.walletId.toString() !== cashAccount._id.toString(),
-    );
-
-    return snapshots.map((snapshot) => ({
-      x: snapshot.snapshotAt,
-      y: snapshot.totalValue,
-      reason: snapshot.source,
-    }));
-  }
-
-  async getCombinedWalletSnapshots(userId, timeframe = "all") {
-    if (!userId) {
-      throw new Error("userId is required");
-    }
-
-    const AllAccounts = await fetchPortfolioAccounts(userId);
-
-    const tradingAccounts = AllAccounts.filter(
-      (acct) => acct._id !== "default",
-    );
-
-    const walletIdArray = tradingAccounts
-      .map((acct) => acct._id.toString())
-      .filter(Boolean);
-
-    if (walletIdArray.length === 0) {
-      return [];
-    }
-
-    const startDate = this.getStartDate(timeframe);
-
-    const query = {
-      userId,
-      walletId: { $in: walletIdArray },
-    };
+    const query = { userId };
 
     if (startDate) {
       query.snapshotAt = { $gte: startDate };
@@ -210,57 +233,90 @@ class WalletSnapshotService {
       .sort({ snapshotAt: 1 })
       .lean();
 
-    if (allSnapshots.length === 0) return [];
+    const snapshots = allSnapshots.filter(
+      (snap) =>
+        !cashAccount || snap.walletId.toString() !== cashAccount._id.toString(),
+    );
 
-    console.log(allSnapshots.length);
+    return snapshots.map((snapshot) => ({
+      x: snapshot.snapshotAt,
+      y: Number(snapshot.totalValue) || 0,
+      reason: snapshot.source,
+    }));
+  }
 
-    const walletData = new Map();
-
-    for (const snap of allSnapshots) {
-      const wid = snap.walletId.toString();
-      if (!walletData.has(wid)) walletData.set(wid, []);
-
-      walletData.get(wid).push({
-        x: new Date(snap.snapshotAt),
-        y: Number(snap.totalValue || 0),
-      });
+  async getCombinedWalletSnapshots(userId, timeframe = "all") {
+    if (!userId) {
+      throw new Error("userId is required");
     }
 
-    // const grouped = {};
+    const allAccounts = await fetchPortfolioAccounts(userId);
 
-    // for (const s of allSnapshots) {
-    //   const wid = s.walletId.toString();
-    //   grouped[wid] = (grouped[wid] || 0) + 1;
-    // }
+    const tradingAccounts = allAccounts.filter(
+      (account) => account._id !== "default",
+    );
 
-    // console.log(grouped);
+    const walletIdArray = tradingAccounts
+      .map((account) => account._id.toString())
+      .filter(Boolean);
 
-    const allTimestamps = [
-      ...new Set(allSnapshots.map((s) => s.snapshotAt.getTime())),
-    ].sort((a, b) => a - b);
+    if (!walletIdArray.length) return [];
 
-    const combined = [];
+    const startDate = this.getStartDate(timeframe);
+
+    // Fetch earlier snapshots too, so each wallet has a starting balance
+    // when the requested timeframe begins.
+    const query = {
+      userId,
+      walletId: { $in: walletIdArray },
+    };
+
+    const allSnapshots = await WalletSnapshot.find(query)
+      .sort({ snapshotAt: 1 })
+      .lean();
+
+    if (!allSnapshots.length) return [];
+
     const lastValues = new Map();
+    const snapshotsByTimestamp = new Map();
 
-    for (const ts of allTimestamps) {
-      const currentTime = new Date(ts);
+    for (const snapshot of allSnapshots) {
+      const timestamp = new Date(snapshot.snapshotAt).getTime();
 
-      const snapsAtThisTime = allSnapshots.filter(
-        (s) => s.snapshotAt.getTime() === ts,
-      );
-
-      for (const snap of snapsAtThisTime) {
-        lastValues.set(snap.walletId.toString(), Number(snap.totalValue || 0));
+      if (!snapshotsByTimestamp.has(timestamp)) {
+        snapshotsByTimestamp.set(timestamp, []);
       }
 
-      let totalY = 0;
+      snapshotsByTimestamp.get(timestamp).push(snapshot);
+    }
+
+    const timestamps = [...snapshotsByTimestamp.keys()].sort((a, b) => a - b);
+
+    const combined = [];
+
+    for (const timestamp of timestamps) {
+      const snapshotsAtTime = snapshotsByTimestamp.get(timestamp);
+
+      for (const snapshot of snapshotsAtTime) {
+        lastValues.set(
+          snapshot.walletId.toString(),
+          Number(snapshot.totalValue) || 0,
+        );
+      }
+
+      if (startDate && timestamp < startDate.getTime()) {
+        continue;
+      }
+
+      let totalValue = 0;
+
       for (const walletId of walletIdArray) {
-        totalY += lastValues.get(walletId) || 0;
+        totalValue += lastValues.get(walletId) || 0;
       }
 
       combined.push({
-        x: currentTime,
-        y: Number(totalY.toFixed(4)),
+        x: new Date(timestamp),
+        y: Number(totalValue.toFixed(4)),
         reason: "combined",
       });
     }

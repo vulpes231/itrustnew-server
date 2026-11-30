@@ -31,19 +31,30 @@ const getUser = async (req, res, next) => {
 };
 
 const getAllUsers = async (req, res, next) => {
-  const sortBy = req.query["sort_by"];
-  const filterBy = req.query["filter_by"];
-
   try {
-    const queryData = { sortBy, filterBy };
-    const { users, totalUser } = await fetchAllUsers(queryData);
+    const {
+      page = 1,
+      limit = 10,
+      sort_by = "createdAt",
+      sort_order = "desc",
+      search = "",
+    } = req.query;
+
+    const queryData = {
+      page,
+      limit,
+      sortBy: sort_by,
+      sortOrder: sort_order,
+      search,
+    };
+
+    const result = await fetchAllUsers(queryData);
+
     res.status(200).json({
-      data: users,
-      pagination: {
-        totalItems: totalUser,
-      },
+      data: result.users,
+      pagination: result.pagination,
       success: true,
-      message: "User fetched successfully.",
+      message: "Users fetched successfully.",
     });
   } catch (error) {
     next(error);

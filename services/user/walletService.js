@@ -321,12 +321,14 @@ async function getWalletInvestData(userId) {
   }
 }
 
-async function calculateNetworth(userId) {
+async function calculateNetworth(userId, session = null) {
   try {
     const [wallets, user, positions] = await Promise.all([
-      Wallet.find({ userId }).lean(),
-      User.findById(userId).lean(),
-      Position.find({ userId }).lean(),
+      Wallet.find({ userId }).session(session).lean(),
+
+      User.findById(userId).session(session).lean(),
+
+      Position.find({ userId, status: "open" }).session(session).lean(),
     ]);
 
     if (!user) {
@@ -336,24 +338,25 @@ async function calculateNetworth(userId) {
     const savingsAccounts = user.savingsAccounts || [];
 
     const totalSavingsBalance = savingsAccounts.reduce(
-      (sum, acct) => sum + (acct.balance.total || 0),
+      (sum, acct) => sum + (Number(acct.balance?.total) || 0),
       0,
     );
 
     const totalBalance = wallets.reduce(
-      (sum, wallet) => sum + (wallet.balance.total || 0),
+      (sum, wallet) => sum + (Number(wallet.balance?.total) || 0),
       0,
     );
 
-    const openTrades = positions.filter((trade) => trade.status === "open");
-
-    const totalPositionValue = openTrades.reduce(
+    const totalPositionPnL = positions.reduce(
       (sum, position) => sum + getPositionUnrealizedPnL(position),
       0,
     );
 
-    const totalNetWorth =
-      totalSavingsBalance + totalBalance + totalPositionValue;
+    const totalNetWorth = totalSavingsBalance + totalBalance + totalPositionPnL;
+
+    if (!Number.isFinite(totalNetWorth)) {
+      throw new CustomError("Invalid net worth calculation", 500);
+    }
 
     return totalNetWorth;
   } catch (error) {

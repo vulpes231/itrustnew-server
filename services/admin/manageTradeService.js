@@ -953,20 +953,85 @@ class TradeService {
   }
 
   async getAllTrades(filters = {}) {
-    const { status, assetType } = filters;
+    const {
+      status,
+      assetType,
+      walletName,
+      userId,
+      sortBy = "createdAt",
+      sortOrder = "desc",
+      page = 1,
+      limit = 10,
+      search = "",
+    } = filters;
+
     const query = {};
 
     if (status) query.status = status;
     if (assetType) query.assetType = assetType;
 
-    const trades = await Trade.find(query)
-      .select("-__v") // exclude unnecessary fields
-      .sort({ createdAt: -1 })
-      .lean() // critical for performance
-      .exec();
+    if (userId) query.userId = userId;
 
-    console.log("trades returned");
-    return { trades };
+    if (walletName) {
+      query["wallet.name"] = walletName;
+    }
+
+    const allowedSortFields = [
+      "createdAt",
+      "updatedAt",
+      "status",
+      "assetType",
+      "amount",
+      "price",
+    ];
+
+    const safeSortBy = allowedSortFields.includes(sortBy)
+      ? sortBy
+      : "createdAt";
+
+    const sort = {
+      [safeSortBy]: sortOrder === "asc" ? 1 : -1,
+    };
+
+    const currentPage = Math.max(1, Number(page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(limit) || 10));
+    const skip = (currentPage - 1) * pageSize;
+
+    // Add search fields that exist in your Trade schema
+    if (search.trim()) {
+      const searchRegex = new RegExp(
+        search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i",
+      );
+
+      query.$or = [{ assetType: searchRegex }, { status: searchRegex }];
+    }
+
+    const [trades, totalItems] = await Promise.all([
+      Trade.find(query)
+        .select("-__v")
+        .sort(sort)
+        .skip(skip)
+        .limit(pageSize)
+        .lean()
+        .exec(),
+
+      Trade.countDocuments(query),
+    ]);
+
+    const totalPages = Math.ceil(totalItems / pageSize);
+
+    return {
+      trades,
+      pagination: {
+        currentPage,
+        pageSize,
+        totalItems,
+        totalPages,
+        hasNextPage: currentPage < totalPages,
+        hasPreviousPage: currentPage > 1,
+      },
+    };
   }
 
   async getUserTrades(userId, filters = {}) {

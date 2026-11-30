@@ -405,9 +405,12 @@ async function processEtfBatch(symbols, etfsBySymbol) {
       }
 
       try {
+        const now = new Date();
+
         const updateData = {
           "priceData.current": quote.price,
-          lastUpdated: new Date(),
+          "priceData.lastPriceFetchedAt": now,
+          lastUpdated: now,
         };
 
         const optionalFields = {
@@ -519,9 +522,12 @@ async function processStockBatch(symbols, stocksBySymbol) {
       }
 
       try {
+        const now = new Date();
+
         const updateData = {
           "priceData.current": quote.price,
-          lastUpdated: new Date(),
+          "priceData.lastPriceFetchedAt": now,
+          lastUpdated: now,
         };
 
         const optionalFields = {
@@ -624,9 +630,12 @@ async function processCryptoBatch(apiIds, assetsByApiId, attempt = 0) {
       }
 
       try {
+        const now = new Date();
+
         const updateFields = {
           "priceData.current": cryptoData.current_price,
-          lastUpdated: new Date(),
+          lastUpdated: now,
+          "priceData.lastPriceFetchedAt": now,
         };
 
         const optionalFields = {
@@ -1280,6 +1289,10 @@ const updatePositionsPerformance = async () => {
       dateA.getMonth() === dateB.getMonth() &&
       dateA.getDate() === dateB.getDate();
 
+    // --------------------------------------------------
+    // 1. Fetch open positions
+    // --------------------------------------------------
+
     const openPositions = await Position.find(
       {
         status: "open",
@@ -1298,10 +1311,57 @@ const updatePositionsPerformance = async () => {
       },
     ).lean();
 
-    if (!openPositions.length) {
-      console.log("No open positions found.");
-      return;
+    console.log(`Found ${openPositions.length} open positions.`);
+
+    // --------------------------------------------------
+    // 2. Collect all wallets and portfolio users
+    // --------------------------------------------------
+
+    const wallets = await Wallet.find(
+      {},
+      {
+        _id: 1,
+        userId: 1,
+      },
+    ).lean();
+
+    const portfolioUserIds = new Set();
+    const affectedWalletIds = new Set();
+
+    // Include every wallet, even if it has no positions.
+    for (const wallet of wallets) {
+      if (wallet.userId) {
+        portfolioUserIds.add(wallet.userId.toString());
+      }
+
+      if (wallet._id) {
+        affectedWalletIds.add(wallet._id.toString());
+      }
     }
+
+    // Include users with savings accounts.
+    const savingsUserIds = await User.distinct("_id", {
+      "savingsAccounts.0": { $exists: true },
+    });
+
+    savingsUserIds.forEach((id) => {
+      portfolioUserIds.add(id.toString());
+    });
+
+    // Include position owners even if they have no wallet.
+    for (const position of openPositions) {
+      if (position.userId) {
+        portfolioUserIds.add(position.userId.toString());
+      }
+
+      if (position.wallet?.id) {
+        affectedWalletIds.add(position.wallet.id.toString());
+      }
+    }
+
+    // --------------------------------------------------
+    // 3. Fetch latest stored asset prices
+    // --------------------------------------------------
 
     const symbols = [
       ...new Set(
@@ -1311,13 +1371,16 @@ const updatePositionsPerformance = async () => {
       ),
     ];
 
-    let currentAssets;
+    let currentAssets = [];
 
-    try {
-      currentAssets = await fetchAssetsWithRetry(symbols);
-    } catch (error) {
-      console.error("Failed to fetch position prices:", error.message);
-      return;
+    if (symbols.length > 0) {
+      try {
+        currentAssets = await fetchAssetsWithRetry(symbols);
+      } catch (error) {
+        console.error("Failed to fetch position prices:", error.message);
+
+        throw error;
+      }
     }
 
     const priceMap = new Map();
@@ -1338,9 +1401,11 @@ const updatePositionsPerformance = async () => {
       });
     }
 
+    // --------------------------------------------------
+    // 4. Calculate position performance
+    // --------------------------------------------------
+
     const positionUpdates = [];
-    const affectedWalletIds = new Set();
-    const affectedUserIds = new Set();
 
     const skipped = {
       missingAssetData: 0,
@@ -1348,6 +1413,8 @@ const updatePositionsPerformance = async () => {
       invalidQuantity: 0,
       invalidPrincipal: 0,
       invalidEntryCost: 0,
+      invalidBonus: 0,
+      invalidCalculation: 0,
     };
 
     for (const position of openPositions) {
@@ -1378,11 +1445,6 @@ const updatePositionsPerformance = async () => {
       const currentPrice = assetData.current;
       const previousClose = assetData.previousClose;
 
-      if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
-        skipped.invalidPrice++;
-        continue;
-      }
-
       const quantity = Number(position.quantity);
       const amountInvested = Number(position.amountInvested);
       const positionCost = Number(position.positionCost);
@@ -1397,32 +1459,58 @@ const updatePositionsPerformance = async () => {
         continue;
       }
 
-      // Do not silently treat missing entry cost as zero.
-      // Zero cost with a non-zero position can produce false profits.
       if (!Number.isFinite(positionCost) || positionCost < 0) {
         skipped.invalidEntryCost++;
+
         console.warn(`Skipping position ${position._id}: invalid positionCost`);
+
         continue;
       }
 
-      // Current market value, excluding bonus.
+      // Current market value excluding bonus.
       const currentBaseValue = quantity * currentPrice;
 
-      // Preserve the existing position bonus.
+      // Preserve existing position bonus.
       const extra = Number(position.performance?.extra ?? 0);
 
       if (!Number.isFinite(extra) || extra < 0) {
+        skipped.invalidBonus++;
+
         console.warn(`Skipping position ${position._id}: invalid bonus`);
+
         continue;
       }
 
+      // Total position value including bonus.
       const currentValue = currentBaseValue + extra;
 
-      // Market P/L + bonus. Margin debt is excluded.
+      // Market P/L + bonus. Margin debt remains excluded.
       const totalReturn = currentBaseValue - positionCost + extra;
 
       const totalReturnPercent =
         amountInvested > 0 ? (totalReturn / amountInvested) * 100 : 0;
+
+      // Validate calculated values before persistence.
+      if (
+        ![
+          currentBaseValue,
+          currentValue,
+          totalReturn,
+          totalReturnPercent,
+        ].every(Number.isFinite)
+      ) {
+        skipped.invalidCalculation++;
+
+        console.warn(
+          `Skipping position ${position._id}: invalid performance calculation`,
+        );
+
+        continue;
+      }
+
+      // ------------------------------------------------
+      // Daily performance calculation
+      // ------------------------------------------------
 
       const openedAt = position.createdAt ? new Date(position.createdAt) : null;
 
@@ -1438,9 +1526,8 @@ const updatePositionsPerformance = async () => {
       let todayStartValue = Number(position.performance?.todayStartValue);
 
       if (!Number.isFinite(todayStartValue) || !startDateIsToday) {
-        // The position's entry cost is the opening-day baseline.
-        // Existing positions establish a fresh baseline at today's
-        // current market value.
+        // New positions use their entry cost.
+        // Existing positions establish a fresh daily baseline.
         todayStartValue = openedToday ? positionCost : currentBaseValue;
       }
 
@@ -1453,26 +1540,39 @@ const updatePositionsPerformance = async () => {
       const todayReturnPercent =
         amountInvested > 0 ? (todayReturn / amountInvested) * 100 : 0;
 
+      // ------------------------------------------------
+      // Prepare bulk update
+      // ------------------------------------------------
+
       positionUpdates.push({
         updateOne: {
           filter: {
             _id: position._id,
             status: "open",
           },
+
           update: {
             $set: {
               "performance.currentBaseValue": round4(currentBaseValue),
+
               "performance.currentValue": round4(currentValue),
+
               "performance.extra": round4(extra),
 
               "performance.totalReturn": round4(totalReturn),
+
               "performance.totalReturnPercent": round4(totalReturnPercent),
 
               "performance.todayStartValue": round4(todayStartValue),
+
               "performance.todayStartDate": todayStart,
+
               "performance.todayMarketReturn": round4(todayMarketReturn),
+
               "performance.todayExtra": round4(todayExtra),
+
               "performance.todayReturn": round4(todayReturn),
+
               "performance.todayReturnPercent": round4(todayReturnPercent),
 
               "performance.currentPrice": round4(currentPrice),
@@ -1488,17 +1588,16 @@ const updatePositionsPerformance = async () => {
           },
         },
       });
-
-      if (position.userId) {
-        affectedUserIds.add(position.userId.toString());
-      }
-
-      if (position.wallet?.id) {
-        affectedWalletIds.add(position.wallet.id.toString());
-      }
     }
 
+    // --------------------------------------------------
+    // 5. Persist position performance in batches
+    // --------------------------------------------------
+
     const BATCH_SIZE = 500;
+
+    let totalMatched = 0;
+    let totalModified = 0;
 
     for (let i = 0; i < positionUpdates.length; i += BATCH_SIZE) {
       const batch = positionUpdates.slice(i, i + BATCH_SIZE);
@@ -1508,6 +1607,9 @@ const updatePositionsPerformance = async () => {
           ordered: false,
         });
 
+        totalMatched += result.matchedCount;
+        totalModified += result.modifiedCount;
+
         console.log("Position performance batch:", {
           attempted: batch.length,
           matched: result.matchedCount,
@@ -1515,14 +1617,23 @@ const updatePositionsPerformance = async () => {
         });
       } catch (error) {
         console.error("Position performance batch failed:", error);
+
+        // Do not create snapshots using potentially stale
+        // position values after a failed batch.
+        throw error;
       }
     }
+
+    // --------------------------------------------------
+    // 6. Create wallet and portfolio snapshots
+    // --------------------------------------------------
 
     const snapshotTime = new Date();
 
     const walletIds = [...affectedWalletIds];
-    const userIds = [...affectedUserIds];
+    const userIds = [...portfolioUserIds];
 
+    // Wallet snapshots
     const walletResults = await Promise.allSettled(
       walletIds.map((walletId) =>
         walletSnapshotService.createWalletSnapshot(
@@ -1543,12 +1654,13 @@ const updatePositionsPerformance = async () => {
       }
     });
 
+    // Portfolio snapshots
     const portfolioResults = await Promise.allSettled(
       userIds.map((userId) =>
         portfolioService.createPortfolioSnapshot(
           userId,
           "cron_update",
-          { timestamp: snapshotTime },
+          { snapshotAt: snapshotTime },
           null,
         ),
       ),
@@ -1563,13 +1675,40 @@ const updatePositionsPerformance = async () => {
       }
     });
 
+    // --------------------------------------------------
+    // 7. Final execution report
+    // --------------------------------------------------
+
     console.log("Position performance update completed:", {
       durationMs: Date.now() - startTime,
-      updated: positionUpdates.length,
+
+      positionsFound: openPositions.length,
+      positionsAttempted: positionUpdates.length,
+
+      matched: totalMatched,
+      modified: totalModified,
+
+      walletsSnapshotted: walletResults.filter(
+        (result) => result.status === "fulfilled",
+      ).length,
+
+      walletsFailed: walletResults.filter(
+        (result) => result.status === "rejected",
+      ).length,
+
+      portfoliosSnapshotted: portfolioResults.filter(
+        (result) => result.status === "fulfilled",
+      ).length,
+
+      portfoliosFailed: portfolioResults.filter(
+        (result) => result.status === "rejected",
+      ).length,
+
       skipped,
     });
   } catch (error) {
     console.error("Error in updatePositionsPerformance:", error);
+
     throw error;
   }
 };

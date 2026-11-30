@@ -57,6 +57,10 @@ const assetSchema = new Schema(
       changePercent: { type: Number },
       volume: { type: Number },
       avgVolume: { type: Number },
+      lastPriceFetchedAt: {
+        type: Date,
+        default: null,
+      },
     },
     historical: {
       yearLow: { type: Number },

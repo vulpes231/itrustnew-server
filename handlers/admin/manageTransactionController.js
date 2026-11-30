@@ -45,26 +45,50 @@ const setTransactionStatus = async (req, res, next) => {
 };
 
 const getAllTransactions = async (req, res, next) => {
-  const sortBy = req.query.sortBy;
-  const limit = Math.min(req.query.limit || 15);
-  const page = Math.max(req.query.page || 1);
-  const filterBy = req.query.filterBy;
+  const {
+    sortBy = "createdAt",
+    sortOrder = "desc",
+    page = 1,
+    limit = 10,
+    type,
+    status,
+    account,
+    search,
+  } = req.query;
+
+  const filterBy = {};
+
+  if (type) filterBy.type = type;
+  if (status) filterBy.status = status;
+  if (account) filterBy.account = account;
+
+  if (search?.trim()) {
+    const escapedSearch = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    filterBy.$or = [
+      { fullname: { $regex: escapedSearch, $options: "i" } },
+      { email: { $regex: escapedSearch, $options: "i" } },
+    ];
+  }
+
   try {
     const { transactions, totalTrnxs, totalPages, currentPage } =
       await fetchAllTransactions({
         sortBy,
+        sortOrder,
         limit,
         page,
         filterBy,
       });
+
     res.status(200).json({
       data: transactions,
       success: true,
-      message: "transactions fetched successfully",
+      message: "Transactions fetched successfully",
       pagination: {
         totalPage: totalPages,
         totalItem: totalTrnxs,
-        currentPage: currentPage,
+        currentPage,
       },
     });
   } catch (error) {
