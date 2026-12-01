@@ -473,7 +473,7 @@ async function loginService(loginData) {
         loginType: "user",
       },
       process.env.ACCESS_TOKEN_SECRET,
-      { expiresIn: "1d" },
+      { expiresIn: "15h" },
     );
 
     const refreshToken = jwt.sign(
@@ -483,7 +483,7 @@ async function loginService(loginData) {
         loginType: "user",
       },
       process.env.REFRESH_TOKEN_SECRET,
-      { expiresIn: "4d" },
+      { expiresIn: "15h" },
     );
 
     user.credentials.refreshToken = refreshToken;
@@ -517,20 +517,22 @@ async function logoutService(userId) {
   if (!userId) {
     throw new CustomError("Bad request!", 400);
   }
-  try {
-    const user = await User.findById(userId);
-    if (!user) {
-      throw new CustomError("User not found!", 404);
-    }
-    user.credentials.refreshToken = null;
-    if (user.accountStatus.twoFaActivated) {
-      user.accountStatus.twoFaVerified = false;
-    }
-    await user.save();
-    return true;
-  } catch (error) {
-    throw new CustomError(error.message, error.statusCode);
+
+  const user = await User.findById(userId);
+
+  if (!user) {
+    throw new CustomError("User not found!", 404);
   }
+
+  user.credentials.refreshToken = null;
+
+  if (user.accountStatus.twoFaActivated) {
+    user.accountStatus.twoFaVerified = false;
+  }
+
+  await user.save();
+
+  return true;
 }
 
 module.exports = {

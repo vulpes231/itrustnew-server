@@ -82,33 +82,39 @@ const finishRegistration = async (req, res, next) => {
 };
 
 const loginUser = async (req, res, next) => {
-  if (!req.body) return res.status(400).json({ message: "Bad request!" });
+  if (!req.body) {
+    return res.status(400).json({ message: "Bad request!" });
+  }
+
   try {
-    const loginData = req.body;
+    const { rememberMe = false, ...loginData } = req.body;
+
     const { accessToken, refreshToken, userInfo } =
       await authService.loginService(loginData);
 
     if (userInfo.accountStatus.twoFaActivated) {
-      res.status(200).json({
-        message: `Verify login.`,
-        token: accessToken,
-        data: userInfo,
-        success: true,
-      });
-    } else {
-      res.cookie("jwt", refreshToken, {
-        httpOnly: true,
-        secure: true,
-        maxAge: 1000 * 60 * 60 * 30,
-      });
-
-      res.status(200).json({
-        message: `Login successfully.`,
+      return res.status(200).json({
+        message: "Verify login.",
         token: accessToken,
         data: userInfo,
         success: true,
       });
     }
+
+    res.cookie("jwt", refreshToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none", // If frontend and backend are cross-origin
+      maxAge: rememberMe ? 15 * 60 * 60 * 1000 : undefined,
+      path: "/",
+    });
+
+    return res.status(200).json({
+      message: "Login successfully.",
+      token: accessToken,
+      data: userInfo,
+      success: true,
+    });
   } catch (error) {
     next(error);
   }
@@ -116,18 +122,22 @@ const loginUser = async (req, res, next) => {
 
 const logoutUser = async (req, res, next) => {
   const userId = req.user.userId;
+
   try {
-    const loggedOut = await authService.logoutService(userId);
-    if (loggedOut) {
-      res.clearCookie("jwt", {
-        httpOnly: true,
-        secure: true,
-        maxAge: 1000 * 60 * 60 * 30,
-      });
-    }
-    res
-      .status(200)
-      .json({ message: "Logout successful.", success: true, data: null });
+    await authService.logoutService(userId);
+
+    res.clearCookie("jwt", {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none", // Match the cookie creation options
+      path: "/",
+    });
+
+    return res.status(200).json({
+      message: "Logout successful.",
+      success: true,
+      data: null,
+    });
   } catch (error) {
     next(error);
   }
