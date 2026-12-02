@@ -45,6 +45,7 @@ app.set("trust proxy", 1);
 const PORT = process.env.PORT || 3000;
 
 app.use(cors(corsOptions));
+app.use(reqLogger);
 
 connectDB();
 
@@ -59,7 +60,6 @@ app.use(express.json());
 app.use("/storage", express.static(path.join(__dirname, "./storage")));
 
 app.use(cookieParser());
-app.use(reqLogger);
 
 // general routes
 const rootRoute = require("./routes/root");
@@ -239,8 +239,8 @@ mongoose.connection.once("connected", async () => {
   }
 });
 
-app.use(errorHandler);
 app.use(errorLogger);
+app.use(errorHandler);
 
 const shutdown = async (signal) => {
   console.log(`\nReceived ${signal}, shutting down gracefully...`);

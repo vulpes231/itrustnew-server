@@ -1,34 +1,46 @@
 const verifyService = require("../../services/user/verifyService");
-const userService = require("../../services/user/userService");
 const queueService = require("../../services/queueService");
-
 const sharp = require("sharp");
 const path = require("path");
 const fs = require("fs").promises;
-
 const { generateFileName, allowedMimeTypes } = require("../../utils/utils");
 const User = require("../../models/User");
 const changeMailService = require("../../services/user/changeMailService");
-
 const ID_PUBLIC_STORAGE_PATH = "/storage/accounts";
 const PROOF_PUBLIC_STORAGE_PATH = "/storage/proofs";
+const ID_STORAGE_PATH = path.join(__dirname, "../../storage/accounts");
 
 const submitDetails = async (req, res, next) => {
-  const ID_STORAGE_PATH = path.join(__dirname, "../../storage/accounts");
-  const userId = req.user.userId;
+  const userId = req.user?.userId;
+  const uploadedFiles = [];
 
   try {
-    const reqData = req.body;
+    const reqData = req.body || {};
+    const files = req.files || [];
 
-    if (!req.files || req.files.length === 0) {
+    if (!userId) {
+      return res.status(401).json({
+        message: "Unauthorized!",
+        success: false,
+      });
+    }
+
+    if (!reqData.idType) {
+      return res.status(400).json({
+        message: "Identification type is required.",
+        success: false,
+      });
+    }
+
+    if (!files.length) {
       return res.status(400).json({
         message: "Main ID image is required.",
         success: false,
       });
     }
 
-    const frontId = req.files[0];
-    const backId = req.files[1];
+    const frontId = files[0];
+    const backId = files[1];
 
     if (!allowedMimeTypes.includes(frontId.mimetype)) {
       return res.status(400).json({
@@ -44,27 +56,6 @@ const submitDetails = async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({
-        message: "User not found!",
-        success: false,
-      });
-    }
-
-    if (user.identityVerification.kycStatus === "pending") {
-      return res.status(400).json({
-        message: "Verification in progress!",
-        success: false,
-      });
-    }
-    if (user.identityVerification.kycStatus === "approved") {
-      return res.status(400).json({
-        message: "Verification completed!",
-        success: false,
-      });
-    }
-
     await fs.mkdir(ID_STORAGE_PATH, { recursive: true });
 
     const frontFileName = generateFileName(
@@ -72,6 +63,7 @@ const submitDetails = async (req, res, next) => {
       "front",
       userId,
     );
+
     const frontFilePath = path.join(ID_STORAGE_PATH, frontFileName);
 
     await sharp(frontId.buffer)
@@ -82,7 +74,9 @@ const submitDetails = async (req, res, next) => {
       .webp({ quality: 80 })
       .toFile(frontFilePath);
 
-    let frontIdPath = `${ID_PUBLIC_STORAGE_PATH}/${frontFileName}`;
+    uploadedFiles.push(frontFilePath);
+
+    const frontIdPath = `${ID_PUBLIC_STORAGE_PATH}/${frontFileName}`;
 
     let backIdPath = null;
     let backFileName = null;
@@ -100,12 +94,14 @@ const submitDetails = async (req, res, next) => {
         .webp({ quality: 80 })
         .toFile(backFilePath);
 
+      uploadedFiles.push(backFilePath);
+
       backIdPath = `${ID_PUBLIC_STORAGE_PATH}/${backFileName}`;
     }
 
     const userData = {
-      ...reqData,
-      userId: userId,
+      userId,
+      idType: reqData.idType,
       frontId: frontIdPath,
       backId: backIdPath,
       frontIdName: frontFileName,
@@ -115,15 +111,22 @@ const submitDetails = async (req, res, next) => {
     const result = await verifyService.submitVerification(userData);
 
     if (result.success) {
-      await queueService.sendToQueue("email_queue", {
-        type: "IDENTITY_UPLOAD_EMAIL",
-        templateData: {
-          username: result.user.personalInfo.username,
-        },
-      });
+      try {
+        await queueService.sendToQueue("email_queue", {
+          type: "IDENTITY_UPLOAD_EMAIL",
+          templateData: {
+            username: result.user.personalInfo.username,
+          },
+        });
+      } catch (queueError) {
+        console.error(
+          "Failed to queue identity verification email:",
+          queueError,
+        );
+      }
     }
 
-    res.status(200).json({
+    return res.status(200).json({
       message: "Verification request pending.",
       data: {
         frontId: frontIdPath,
@@ -132,6 +135,20 @@ const submitDetails = async (req, res, next) => {
       success: true,
     });
   } catch (error) {
+    // Remove uploaded files if verification submission failed
+    await Promise.all(
+      uploadedFiles.map(async (filePath) => {
+        try {
+          await fs.rm(filePath, { force: true });
+        } catch (cleanupError) {
+          console.error(
+            `Failed to remove uploaded file ${filePath}:`,
+            cleanupError.message,
+          );
+        }
+      }),
+    );
+
     next(error);
   }
 };

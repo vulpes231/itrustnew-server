@@ -28,14 +28,21 @@ async function registerService(userData) {
     throw new CustomError("Username, password and email required!", 400);
   }
 
+  const formattedEmail = email.trim().toLowerCase();
+  const formattedUsername = username.trim();
   const session = await mongoose.startSession();
 
   try {
+    const hashPassword = await bcrypt.hash(password, 10);
     const result = await session.withTransaction(
       async () => {
         const [existingUser, existingEmail] = await Promise.all([
-          User.findOne({ "personalInfo.username": username }).session(session),
-          User.findOne({ "contactInfo.email": email }).session(session),
+          User.findOne({ "personalInfo.username": formattedUsername }).session(
+            session,
+          ),
+          User.findOne({ "contactInfo.email": formattedEmail }).session(
+            session,
+          ),
         ]);
 
         if (existingUser) {
@@ -45,19 +52,17 @@ async function registerService(userData) {
           throw new CustomError("Email already in use!", 409);
         }
 
-        const hashPassword = await bcrypt.hash(password, 10);
-
         const userInfo = {
           personalInfo: {
             firstName: firstname,
             lastName: lastname,
-            username: username,
+            username: formattedUsername,
           },
           credentials: {
             password: hashPassword,
           },
           contactInfo: {
-            email: email,
+            email: formattedEmail,
           },
         };
 

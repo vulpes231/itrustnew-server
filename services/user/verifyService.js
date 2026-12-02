@@ -148,29 +148,83 @@ async function verifyMail(verifyData) {
 async function submitVerification(userData) {
   const { userId, frontId, backId, idType, frontIdName, backIdName } = userData;
 
-  if (!idType || !userId || !frontId || !frontIdName)
-    throw new CustomError("Bad request, Imcomplete data!", 400);
-  try {
-    const user = await User.findById(userId);
-    if (!user) throw new CustomError("User not found!", 404);
+  if (!userId || !idType || !frontId || !frontIdName) {
+    throw new CustomError("Bad request, incomplete data!", 400);
+  }
 
-    await Verification.create({
-      userId,
-      frontId,
-      backId,
-      fullname: user.fullName,
-      idType,
-      frontIdName,
-      backIdName,
+  const session = await mongoose.startSession();
+
+  try {
+    const result = await session.withTransaction(async () => {
+      const user = await User.findById(userId).session(session);
+
+      if (!user) {
+        throw new CustomError("User not found!", 404);
+      }
+
+      if (user.identityVerification?.kycStatus === "pending") {
+        throw new CustomError("Verification in progress!", 409);
+      }
+
+      if (user.identityVerification?.kycStatus === "approved") {
+        throw new CustomError("Verification completed!", 409);
+      }
+
+      const existingVerification = await Verification.findOne({
+        userId,
+        status: "pending",
+      }).session(session);
+
+      if (existingVerification) {
+        throw new CustomError(
+          "You already have a pending verification submission!",
+          409,
+        );
+      }
+
+      await Verification.create(
+        [
+          {
+            userId,
+            frontId,
+            backId: backId || null,
+            fullname: user.fullName,
+            idType,
+            frontIdName,
+            backIdName: backIdName || null,
+            status: "pending",
+          },
+        ],
+        { session },
+      );
+
+      user.identityVerification ??= {};
+
+      user.identityVerification.idType = idType;
+      user.identityVerification.kycStatus = "pending";
+
+      await user.save({ session });
+
+      return {
+        success: true,
+        user,
+      };
     });
 
-    user.identityVerification.idType = idType;
-    user.identityVerification.kycStatus = "pending";
-    await user.save();
-    return { success: true, user };
+    return result;
   } catch (error) {
-    if (error instanceof CustomError) throw error;
-    throw new CustomError(error.message, error.statusCode);
+    console.error("KYC submission failed:", error);
+
+    if (error instanceof CustomError) {
+      throw error;
+    }
+
+    throw new CustomError(
+      error.message || "Failed to submit verification",
+      error.statusCode || 500,
+    );
+  } finally {
+    await session.endSession();
   }
 }
 
