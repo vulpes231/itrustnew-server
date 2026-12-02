@@ -4,6 +4,7 @@ require("dotenv").config();
 const bcrypt = require("bcryptjs");
 const { CustomError } = require("../../utils/utils");
 const Verification = require("../../models/Verification");
+const { default: mongoose } = require("mongoose");
 
 async function authUser(authData) {
   const { email, code } = authData;
