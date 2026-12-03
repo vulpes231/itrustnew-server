@@ -14,6 +14,73 @@ const CRON_DELAY_MS = process.env.CRON_DELAY_MS || 300;
 const COIN_GECKO_API_URL = "https://api.coingecko.com/api/v3";
 const VS_CURRENCY = "usd";
 const REQUEST_DELAY = 6500;
+const tierService = require("../services/user/tierService");
+
+async function runTierJob() {
+  const startedAt = Date.now();
+
+  const stats = {
+    totalUsers: 0,
+    checked: 0,
+    upgraded: 0,
+    unchanged: 0,
+    failed: 0,
+    errors: [],
+  };
+
+  console.log("[TIER JOB] Starting tier progression scan...");
+
+  const cursor = User.find({}).select("_id").lean().cursor({ batchSize: 100 });
+
+  try {
+    for await (const user of cursor) {
+      stats.totalUsers++;
+
+      try {
+        const result = await tierService.updateTierProgress(user._id);
+
+        stats.checked++;
+
+        if (result.upgraded) {
+          stats.upgraded++;
+
+          console.log(
+            `[TIER JOB] User ${user._id} upgraded to tier ${result.currentTier}`,
+          );
+        } else {
+          stats.unchanged++;
+        }
+      } catch (error) {
+        stats.failed++;
+
+        stats.errors.push({
+          userId: String(user._id),
+          message: error.message,
+        });
+
+        console.error(
+          `[TIER JOB] Failed to update user ${user._id}:`,
+          error.message,
+        );
+      }
+    }
+  } finally {
+    await cursor.close();
+  }
+
+  stats.duration = `${((Date.now() - startedAt) / 1000).toFixed(2)}s`;
+
+  console.log("[TIER JOB] Scan completed:", {
+    totalUsers: stats.totalUsers,
+    checked: stats.checked,
+    upgraded: stats.upgraded,
+    unchanged: stats.unchanged,
+    failed: stats.failed,
+    duration: stats.duration,
+  });
+
+  return stats;
+}
 
 async function updateAssetsData() {
   console.log("Starting asset data update...");
@@ -2084,4 +2151,5 @@ module.exports = {
   captureDailyPositionPerformanceBaseline,
   captureDailyTradePerformanceBaseline,
   closeExpiredPlans,
+  runTierJob,
 };

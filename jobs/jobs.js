@@ -11,6 +11,7 @@ const {
   captureDailyPositionPerformanceBaseline,
   captureDailyTradePerformanceBaseline,
   closeExpiredPlans,
+  runTierJob,
 } = require("./customJobs");
 
 const activeJobs = new Set();
@@ -19,9 +20,6 @@ const runningJobs = new Set();
 const enableCrons =
   process.env.NODE_ENV === "production" || process.env.ENABLE_CRONS === "1";
 
-// Shared lock for asset updates and position valuation.
-// Prevents position snapshots from being created while
-// asset prices are still being refreshed.
 const MARKET_DATA_LOCK = "marketDataPipeline";
 
 async function runWithLock(jobName, task) {
@@ -60,8 +58,6 @@ async function runWithLock(jobName, task) {
   }
 }
 
-// Runs asset updates followed by position recalculation.
-// Both operations must complete in this order.
 async function runMarketDataPipeline() {
   console.log("[CRON] Starting market data pipeline");
 
@@ -100,7 +96,7 @@ function initCronJobs() {
 
     positionBaseline: process.env.CRON_POSITION_BASELINE || "0 0 * * *",
 
-    expiredPlans: process.env.CRON_EXPIRED_PLANS || "*/5 * * * *",
+    tierPerformance: process.env.CRON_TIER_PERFORMANCE || "*/40 * * * *",
   };
 
   // --------------------------------------------------
@@ -155,6 +151,29 @@ function initCronJobs() {
   );
 
   activeJobs.add(expiredPlansJob);
+
+  // --------------------------------------------------
+  // TIER JOB
+  // --------------------------------------------------
+
+  const tierUpdateJob = cron.schedule(
+    schedules.tierPerformance,
+    () =>
+      runWithLock("tierPerformance", async () => {
+        console.log(`[CRON] Starting tier update ${new Date().toISOString()}`);
+
+        const result = await runTierJob();
+
+        console.log("[CRON] Tier update completed:", result);
+
+        return result;
+      }),
+    {
+      scheduled: enableCrons,
+    },
+  );
+
+  activeJobs.add(tierUpdateJob);
 
   // --------------------------------------------------
   // ASSET UPDATE + POSITION PERFORMANCE
