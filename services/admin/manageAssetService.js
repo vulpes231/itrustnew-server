@@ -25,7 +25,7 @@ class ManageAssetService {
       throw new CustomError("Invalid asset type.", 400);
     }
 
-    const existingAsset = await Asset.findOne({ symbol });
+    const existingAsset = await Asset.findOne({ symbol, type });
 
     if (existingAsset) {
       throw new CustomError("Asset already exists.", 409);

@@ -76,22 +76,31 @@ class ManageWalletService {
   }
 
   async updateWalletLock(formData) {
-    const { isLocked, walletId, message } = formData;
-    if (!walletId || !isLocked)
-      throw new CustomError("Wallet ID required!", 400);
+    const { isLocked = false, walletId, message } = formData;
+
+    if (!walletId || typeof isLocked !== "boolean") {
+      throw new CustomError("Wallet ID and valid lock status required!", 400);
+    }
+
     try {
       const wallet = await Wallet.findById(walletId);
-      if (!wallet) throw new CustomError("Wallet not found!", 404);
 
-      if (isLocked) wallet.isLocked = isLocked;
-      if (message) wallet.lockedMessage = message;
+      if (!wallet) {
+        throw new CustomError("Wallet not found!", 404);
+      }
+
+      wallet.isLocked = isLocked;
+      wallet.lockedMessage = isLocked ? message || "" : "";
+
       await wallet.save();
 
-      return { success: true, isLocked: wallet.isLocked };
+      return {
+        success: true,
+        isLocked: wallet.isLocked,
+      };
     } catch (error) {
-      if (error instanceof CustomError) {
-        throw error;
-      }
+      if (error instanceof CustomError) throw error;
+
       throw new CustomError(
         error.message || "Unable to perform operation",
         error.statusCode || 500,
