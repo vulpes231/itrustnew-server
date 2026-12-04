@@ -170,7 +170,7 @@ class UserTierService {
       throw new CustomError("Transaction not found!", 404);
     }
 
-    if (!user.accountTier?.isCodeActivated) {
+    if (user.accountTier.isCodeActivated !== true) {
       throw new CustomError("Contact admin", 400);
     }
 
