@@ -60,13 +60,13 @@ async function editBank(data) {
 }
 
 async function editWallets(data) {
-  const { btc, eth, usdtTrc, usdtErc, usdc } = data;
+  const { btc, eth, usdtTrc, usdtErc, usdcErc } = data;
   try {
     const settings = await WalletSetting.findOne({ name: "global" });
 
     if (btc) settings.cryptoWallets.btc = btc;
     if (eth) settings.cryptoWallets.eth = eth;
-    if (usdc) settings.cryptoWallets.usdc = usdc;
+    if (usdcErc) settings.cryptoWallets.usdcErc = usdcErc;
     if (usdtTrc) settings.cryptoWallets.usdtTrc = usdtTrc;
     if (usdtErc) settings.cryptoWallets.usdtErc = usdtErc;
 

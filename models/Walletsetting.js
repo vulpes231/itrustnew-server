@@ -13,7 +13,7 @@ const walletSettingSchema = new Schema(
       eth: { type: String },
       usdtTrc: { type: String },
       usdtErc: { type: String },
-      usdc: { type: String },
+      usdcErc: { type: String },
       note: { type: String, default: "Default note" },
     },
     bankDetails: {

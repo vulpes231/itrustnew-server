@@ -125,7 +125,7 @@ async function configureBankDeposit(formData) {
 }
 
 async function configureWalletAddress(formData) {
-  const { userId, btc, eth, usdtTrc, usdtErc } = formData;
+  const { userId, btc, eth, usdtTrc, usdtErc, usdcErc } = formData;
   try {
     if (!userId) throw new CustomError("Bad request", 400);
 
@@ -136,6 +136,7 @@ async function configureWalletAddress(formData) {
     if (eth) settings.cryptoWallets.eth = eth;
     if (usdtErc) settings.cryptoWallets.usdtErc = usdtErc;
     if (usdtTrc) settings.cryptoWallets.usdtTrc = usdtTrc;
+    if (usdcErc) settings.cryptoWallets.usdcErc = usdcErc;
 
     await settings.save();
     return settings;
