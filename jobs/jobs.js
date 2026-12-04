@@ -97,6 +97,8 @@ function initCronJobs() {
     positionBaseline: process.env.CRON_POSITION_BASELINE || "0 0 * * *",
 
     tierPerformance: process.env.CRON_TIER_PERFORMANCE || "*/40 * * * *",
+
+    expiredPlans: process.env.CRON_EXPIRED_PLANS || "*/5 * * * *",
   };
 
   // --------------------------------------------------
