@@ -625,9 +625,10 @@ async function editTransactionInfo(transactionData) {
 
 async function deleteTransaction(transactionId) {
   const session = await mongoose.startSession();
-  session.startTransaction();
 
   try {
+    session.startTransaction();
+
     const transaction =
       await Transaction.findById(transactionId).session(session);
 
@@ -650,7 +651,10 @@ async function deleteTransaction(transactionId) {
       throw new CustomError("Invalid transaction amount!", 400);
     }
 
-    if (transaction.type === "deposit") {
+    const isProcessed = transaction.status === "processed";
+    const isPending = ["pending", "in process"].includes(transaction.status);
+
+    if (transaction.type === "deposit" && isProcessed) {
       if (transactionAccount.balance.available < parsedAmount) {
         throw new CustomError(
           "Insufficient funds to reverse this deposit!",
@@ -660,15 +664,16 @@ async function deleteTransaction(transactionId) {
 
       transactionAccount.balance.total -= parsedAmount;
       transactionAccount.balance.available -= parsedAmount;
-    } else if (
-      transaction.type === "withdraw" &&
-      ["pending", "in process"].includes(transaction.status)
-    ) {
-      transactionAccount.balance.total += parsedAmount;
-      transactionAccount.balance.available += parsedAmount;
+
+      await transactionAccount.save({ session });
     }
 
-    await transactionAccount.save({ session });
+    if (transaction.type === "withdraw" && isPending) {
+      transactionAccount.balance.total += parsedAmount;
+      transactionAccount.balance.available += parsedAmount;
+
+      await transactionAccount.save({ session });
+    }
 
     await Transaction.deleteOne({ _id: transactionId }, { session });
 
@@ -676,7 +681,9 @@ async function deleteTransaction(transactionId) {
 
     return { status: true };
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
 
     throw new CustomError(
       error.message || "Unable to complete operation",
