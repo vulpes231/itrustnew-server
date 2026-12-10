@@ -109,6 +109,8 @@ const positionSchema = new Schema(
           percentClosed: Number,
           quantityClosed: Number,
           principalClosed: Number,
+          positionCostClosed: Number,
+          marginDebtRepaid: Number,
           profitLossClosed: Number,
           closedAt: Date,
           remainingQuantity: Number,

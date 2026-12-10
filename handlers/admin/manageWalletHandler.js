@@ -29,6 +29,20 @@ const editWalletBalance = async (req, res, next) => {
   }
 };
 
+const setMaximumLeverage = async (req, res, next) => {
+  try {
+    const result = await manageWalletService.updateMaxLeverage(req.body);
+
+    res.status(200).json({
+      message: "Maximum leverage updated successfully",
+      data: result.maxLeverage,
+      success: true,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 const toggleWalletLock = async (req, res, next) => {
   const { isLocked, walletId, message } = req.body;
   try {
@@ -48,4 +62,9 @@ const toggleWalletLock = async (req, res, next) => {
   }
 };
 
-module.exports = { adminGetUserWallets, editWalletBalance, toggleWalletLock };
+module.exports = {
+  adminGetUserWallets,
+  editWalletBalance,
+  toggleWalletLock,
+  setMaximumLeverage,
+};

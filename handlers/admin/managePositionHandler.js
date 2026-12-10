@@ -66,7 +66,6 @@ const removePositionInfo = async (req, res, next) => {
 const exitTrade = async (req, res, next) => {
   const { positionId } = req.params;
   const { amount, notifyUser, userId } = req.body;
-  console.log("processing");
 
   try {
     const result = await managePositionService.closePosition({
@@ -74,29 +73,37 @@ const exitTrade = async (req, res, next) => {
       amount,
     });
 
+    const closePercentage = result.close.closePercentage;
+    const isPartialClose = closePercentage < 100;
+
     if (result.success && notifyUser) {
       const user = await User.findById(userId).lean();
+
       if (!user) {
         throw new Error("User not found!", 400);
       }
 
       const userEmail = user.contactInfo.email;
+
       await queueService.sendToQueue("email_queue", {
         type: "TRADE_EMAIL",
         to: userEmail,
         templateData: {
-          trade: result.trade,
-          closedPortion: result.closedPortion,
-          isPartialClose: result.closedPortion.percentClosed !== 100,
+          trade: result.sellTrade,
+          closedPortion: {
+            percentClosed: closePercentage,
+            profitLoss: result.close.profitLoss,
+            cashReturned: result.close.cashReturned,
+          },
+          isPartialClose,
         },
       });
     }
 
     res.status(200).json({
-      message:
-        result.closedPortion.percentClosed === 100
-          ? "Trade closed successfully."
-          : `${result.closedPortion.percentClosed}% of trade closed successfully.`,
+      message: !isPartialClose
+        ? "Position closed successfully."
+        : `${closePercentage}% of position closed successfully.`,
       data: result,
       success: true,
     });

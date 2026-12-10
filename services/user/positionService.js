@@ -17,104 +17,14 @@ const {
   validateMarketPrice,
 } = require("../../utils/trading/tradeValidation");
 
+const positionBuyService = require("../trading/positions/positionBuyService");
+const positionSellService = require("../trading/positions/positionSellService");
+const positionExtraService = require("../trading/positions/positionExtraService");
+const positionPerformanceService = require("../trading/positions/positionPerformanceService");
+
 class PositionService {
   async redistributeTradeExtra(position, session = null) {
-    if (!position.tradeIds?.length) return;
-
-    let query = Trade.find({
-      _id: { $in: position.tradeIds },
-      orderType: "buy",
-      status: "open",
-    });
-
-    if (session) query = query.session(session);
-
-    const trades = await query;
-
-    if (!trades.length) return;
-
-    const positionExtra = Number(position.performance?.extra ?? 0);
-
-    if (!Number.isFinite(positionExtra) || positionExtra < 0) {
-      throw new CustomError(
-        "Position bonus must be a valid non-negative number!",
-        400,
-      );
-    }
-
-    const tradeAmounts = trades.map((trade) => {
-      const amount = Number(trade.execution?.amount);
-
-      if (!Number.isFinite(amount) || amount < 0) {
-        throw new CustomError(
-          `Invalid execution amount for trade ${trade._id}`,
-          400,
-        );
-      }
-
-      return amount;
-    });
-
-    const totalAmount = tradeAmounts.reduce((sum, amount) => sum + amount, 0);
-
-    let distributedExtra = 0;
-
-    for (let i = 0; i < trades.length; i++) {
-      const trade = trades[i];
-
-      // Allocate the remaining bonus by each trade's remaining
-      // user-funded principal. The last trade gets the rounding remainder.
-      const tradeExtra =
-        i === trades.length - 1
-          ? Number((positionExtra - distributedExtra).toFixed(4))
-          : Number(
-              (totalAmount > 0
-                ? positionExtra * (tradeAmounts[i] / totalAmount)
-                : positionExtra / trades.length
-              ).toFixed(4),
-            );
-
-      if (tradeExtra < 0 || !Number.isFinite(tradeExtra)) {
-        throw new CustomError("Invalid bonus allocation!", 400);
-      }
-
-      if (!trade.performance) trade.performance = {};
-
-      const currentBaseValue = Number(trade.performance.currentBaseValue);
-
-      const entryCost = Number(trade.execution?.positionCost);
-
-      if (
-        !Number.isFinite(currentBaseValue) ||
-        currentBaseValue < 0 ||
-        !Number.isFinite(entryCost) ||
-        entryCost < 0
-      ) {
-        throw new CustomError(
-          `Missing or invalid market value or entry cost for trade ${trade._id}`,
-          400,
-        );
-      }
-
-      trade.extra = tradeExtra;
-
-      trade.performance.currentValue = Number(
-        (currentBaseValue + tradeExtra).toFixed(4),
-      );
-
-      const totalReturn = currentBaseValue - entryCost + tradeExtra;
-
-      trade.performance.totalReturn = Number(totalReturn.toFixed(4));
-
-      trade.performance.totalReturnPercent =
-        tradeAmounts[i] > 0
-          ? Number(((totalReturn / tradeAmounts[i]) * 100).toFixed(4))
-          : 0;
-
-      await trade.save(session ? { session } : {});
-
-      distributedExtra += tradeExtra;
-    }
+    return positionExtraService.redistributeTradeExtra(position, session);
   }
 
   async liquidatePosition({ userId, positionId }) {
@@ -294,6 +204,45 @@ class PositionService {
         await trade.save({ session });
       }
 
+      const [sellTrade] = await Trade.create(
+        [
+          {
+            userId,
+            asset: position.asset,
+            wallet: position.wallet,
+
+            orderType: "sell",
+            status: "closed",
+            closedAt: new Date(),
+
+            execution: {
+              price: currentPrice,
+              quantity,
+              amount: principal,
+              positionAmount: positionCost,
+              positionCost,
+              marginDebt,
+              leverage: 1,
+              type: "market",
+            },
+
+            extra,
+
+            performance: {
+              currentPrice,
+              currentBaseValue,
+              currentValue: proceeds,
+              totalReturn: realizedProfit,
+              totalReturnPercent,
+            },
+
+            fullname: position.fullname,
+            assetType: position.asset.type,
+          },
+        ],
+        { session },
+      );
+
       wallet.balance.available = availableBalance + proceeds;
       wallet.balance.total = totalBalance + realizedProfit;
 
@@ -360,17 +309,7 @@ class PositionService {
   }
 
   async updatePosition(trade, session = null) {
-    const {
-      userId,
-      asset,
-      orderType,
-      execution,
-      wallet,
-      planId,
-      fullname,
-      assetType,
-      extra,
-    } = trade;
+    const { userId, asset, orderType, wallet } = trade;
 
     const query = {
       userId,
@@ -381,507 +320,28 @@ class PositionService {
 
     let positionQuery = Position.findOne(query);
 
-    if (session) positionQuery = positionQuery.session(session);
+    if (session) {
+      positionQuery = positionQuery.session(session);
+    }
 
     let position = await positionQuery;
 
-    const toNumber = (value, fallback = NaN) => {
-      if (value === null || value === undefined || value === "") {
-        return fallback;
-      }
-
-      const number = Number(value);
-
-      return Number.isFinite(number) ? number : fallback;
-    };
-
-    const round = (value) => Number(value.toFixed(4));
-
-    // Recover remaining cost basis if a legacy position lacks it.
-    const getEntryCost = async (pos, fallbackPrice) => {
-      const quantity = toNumber(pos.quantity, 0);
-      const storedCost = toNumber(pos.positionCost, 0);
-      const averagePrice = toNumber(pos.averageEntryPrice, 0);
-
-      if (storedCost > 0) return storedCost;
-
-      if (averagePrice > 0 && quantity > 0) {
-        return quantity * averagePrice;
-      }
-
-      const tradeIds = pos.tradeIds || [];
-
-      if (tradeIds.length) {
-        let tradesQuery = Trade.find({
-          _id: { $in: tradeIds },
-          orderType: "buy",
-          status: "open",
-        });
-
-        if (session) tradesQuery = tradesQuery.session(session);
-
-        const originalTrades = await tradesQuery;
-
-        let costTotal = 0;
-        let quantityTotal = 0;
-
-        for (const originalTrade of originalTrades) {
-          const tradeQty = toNumber(originalTrade.execution?.quantity, 0);
-
-          if (tradeQty <= 0) continue;
-
-          const savedCost = toNumber(originalTrade.execution?.positionCost, 0);
-
-          const savedExposure = toNumber(
-            originalTrade.execution?.positionAmount,
-            0,
-          );
-
-          const entryPrice = toNumber(originalTrade.execution?.price, 0);
-
-          const tradeCost =
-            savedCost > 0
-              ? savedCost
-              : savedExposure > 0
-                ? savedExposure
-                : entryPrice > 0
-                  ? tradeQty * entryPrice
-                  : 0;
-
-          if (!Number.isFinite(tradeCost) || tradeCost <= 0) {
-            continue;
-          }
-
-          costTotal += tradeCost;
-          quantityTotal += tradeQty;
-        }
-
-        if (costTotal > 0 && quantityTotal > 0 && quantity > 0) {
-          return (costTotal / quantityTotal) * quantity;
-        }
-      }
-
-      // Last resort for legacy records only.
-      // This assumes the current market price approximates entry cost.
-      if (quantity > 0 && fallbackPrice > 0) {
-        return quantity * fallbackPrice;
-      }
-
-      return 0;
-    };
+    const redistributeTradeExtra = this.redistributeTradeExtra.bind(this);
 
     if (orderType === "buy") {
-      const tradeQuantity = toNumber(execution.quantity);
-      const tradeAmount = toNumber(execution.amount);
-      const tradePrice = toNumber(execution.price);
-      const tradeExtra = toNumber(extra, 0);
-
-      const storedCost = toNumber(execution.positionCost, 0);
-      const storedExposure = toNumber(execution.positionAmount, 0);
-
-      const tradeEntryCost =
-        storedCost > 0
-          ? storedCost
-          : storedExposure > 0
-            ? storedExposure
-            : tradeQuantity * tradePrice;
-
-      const tradeMarginDebt = toNumber(
-        execution.marginDebt,
-        Math.max(0, tradeEntryCost - tradeAmount),
+      position = await positionBuyService.execute(
+        trade,
+        position,
+        session,
+        redistributeTradeExtra,
       );
-
-      if (
-        !Number.isFinite(tradeQuantity) ||
-        tradeQuantity <= 0 ||
-        !Number.isFinite(tradeAmount) ||
-        tradeAmount <= 0 ||
-        !Number.isFinite(tradePrice) ||
-        tradePrice <= 0 ||
-        !Number.isFinite(tradeEntryCost) ||
-        tradeEntryCost <= 0 ||
-        !Number.isFinite(tradeMarginDebt) ||
-        tradeMarginDebt < 0 ||
-        !Number.isFinite(tradeExtra) ||
-        tradeExtra < 0
-      ) {
-        throw new CustomError("Invalid position values!", 400);
-      }
-
-      if (position) {
-        const existingAmount = toNumber(position.amountInvested, 0);
-        const existingQuantity = toNumber(position.quantity, 0);
-        const existingDebt = toNumber(position.marginDebt, 0);
-        const existingExtra = toNumber(position.performance?.extra, 0);
-
-        if (
-          existingAmount < 0 ||
-          existingQuantity < 0 ||
-          existingDebt < 0 ||
-          existingExtra < 0
-        ) {
-          throw new CustomError(
-            "Existing position has invalid accounting values!",
-            400,
-          );
-        }
-
-        const existingCost = await getEntryCost(position, tradePrice);
-
-        if (existingQuantity > 0 && existingCost <= 0) {
-          throw new CustomError(
-            "Unable to determine existing position cost basis!",
-            400,
-          );
-        }
-
-        const newTotalAmount = existingAmount + tradeAmount;
-        const newTotalQuantity = existingQuantity + tradeQuantity;
-        const newPositionCost = existingCost + tradeEntryCost;
-        const newMarginDebt = existingDebt + tradeMarginDebt;
-        const newExtra = existingExtra + tradeExtra;
-
-        // The latest execution price is used for this immediate valuation.
-        const newBaseValue = newTotalQuantity * tradePrice;
-
-        position.amountInvested = newTotalAmount;
-        position.quantity = newTotalQuantity;
-        position.positionCost = newPositionCost;
-        position.marginDebt = newMarginDebt;
-
-        position.averageEntryPrice =
-          newTotalQuantity > 0 ? newPositionCost / newTotalQuantity : 0;
-
-        if (!position.performance) position.performance = {};
-
-        position.performance.currentBaseValue = newBaseValue;
-        position.performance.currentValue = newBaseValue + newExtra;
-        position.performance.currentPrice = tradePrice;
-        position.performance.extra = newExtra;
-
-        position.performance.totalReturn =
-          newBaseValue - newPositionCost + newExtra;
-
-        position.performance.totalReturnPercent =
-          newTotalAmount > 0
-            ? (position.performance.totalReturn / newTotalAmount) * 100
-            : 0;
-
-        if (!position.tradeIds) position.tradeIds = [];
-
-        if (
-          trade._id &&
-          !position.tradeIds.some(
-            (id) => id.toString() === trade._id.toString(),
-          )
-        ) {
-          position.tradeIds.push(trade._id);
-        }
-
-        if (!position.history) position.history = [];
-
-        position.history.push({
-          action: "add",
-          tradeId: trade._id,
-          quantity: tradeQuantity,
-          amount: tradeAmount,
-          positionAmount: tradeEntryCost,
-          marginDebt: tradeMarginDebt,
-          price: tradePrice,
-          extra: tradeExtra,
-          timestamp: new Date(),
-        });
-
-        await position.save(session ? { session } : {});
-
-        await this.redistributeTradeExtra(position, session);
-      } else {
-        const currentBaseValue = tradeQuantity * tradePrice;
-        const currentValue = currentBaseValue + tradeExtra;
-
-        const positionData = {
-          userId,
-
-          asset: {
-            assetId: asset.assetId,
-            name: asset.name,
-            symbol: asset.symbol,
-            img: asset.img,
-            type: assetType,
-          },
-
-          planId: planId || null,
-          orderType: "buy",
-
-          wallet: {
-            id: wallet.id,
-            name: wallet.name,
-          },
-
-          amountInvested: tradeAmount,
-          positionCost: tradeEntryCost,
-          marginDebt: tradeMarginDebt,
-          quantity: tradeQuantity,
-
-          averageEntryPrice: tradeEntryCost / tradeQuantity,
-
-          performance: {
-            currentBaseValue,
-            currentPrice: tradePrice,
-            currentValue,
-            extra: tradeExtra,
-
-            totalReturn: currentBaseValue - tradeEntryCost + tradeExtra,
-
-            totalReturnPercent:
-              tradeAmount > 0
-                ? ((currentBaseValue - tradeEntryCost + tradeExtra) /
-                    tradeAmount) *
-                  100
-                : 0,
-
-            todayReturn: 0,
-            todayReturnPercent: 0,
-            todayMarketReturn: 0,
-            todayExtra: 0,
-            todayStartValue: currentBaseValue,
-            todayStartDate: new Date(),
-            previousClose: tradePrice,
-          },
-
-          status: "open",
-          fullname,
-          partialCloses: [],
-          tradeIds: trade._id ? [trade._id] : [],
-
-          history: [
-            {
-              action: "create",
-              tradeId: trade._id,
-              quantity: tradeQuantity,
-              amount: tradeAmount,
-              positionAmount: tradeEntryCost,
-              marginDebt: tradeMarginDebt,
-              price: tradePrice,
-              extra: tradeExtra,
-              timestamp: new Date(),
-            },
-          ],
-        };
-
-        const [createdPosition] = await Position.create(
-          [positionData],
-          session ? { session } : {},
-        );
-
-        position = createdPosition;
-
-        await this.redistributeTradeExtra(position, session);
-      }
     } else if (orderType === "sell") {
-      if (!position) {
-        throw new CustomError("No open position found for this asset", 400);
-      }
-
-      if (!position.performance) position.performance = {};
-
-      const oldQuantity = toNumber(position.quantity, 0);
-      const oldPrincipal = toNumber(position.amountInvested, 0);
-      const oldDebt = toNumber(position.marginDebt, 0);
-      const oldExtra = toNumber(position.performance.extra, 0);
-
-      const sellQuantity = toNumber(execution.quantity);
-      const sellPrice = toNumber(execution.price);
-
-      if (
-        oldQuantity <= 0 ||
-        oldPrincipal < 0 ||
-        oldDebt < 0 ||
-        oldExtra < 0 ||
-        !Number.isFinite(sellQuantity) ||
-        sellQuantity <= 0 ||
-        sellQuantity > oldQuantity + 0.000001 ||
-        !Number.isFinite(sellPrice) ||
-        sellPrice <= 0
-      ) {
-        throw new CustomError("Invalid sell values!", 400);
-      }
-
-      const oldCost = await getEntryCost(position, sellPrice);
-
-      if (!Number.isFinite(oldCost) || oldCost <= 0) {
-        throw new CustomError("Unable to determine position entry cost!", 400);
-      }
-
-      const quantityRatio = Math.min(sellQuantity / oldQuantity, 1);
-      const isFullClose = quantityRatio >= 1 - 0.000001;
-
-      const actualSellQuantity = isFullClose ? oldQuantity : sellQuantity;
-
-      const sellMarketValue = actualSellQuantity * sellPrice;
-
-      const suppliedMarketValue = toNumber(execution.positionAmount, NaN);
-
-      // positionAmount on a sell record means market value closed,
-      // not original buy-side exposure.
-      if (
-        Number.isFinite(suppliedMarketValue) &&
-        Math.abs(suppliedMarketValue - sellMarketValue) >
-          Math.max(0.01, sellMarketValue * 0.000001)
-      ) {
-        throw new CustomError(
-          "Sell market value does not match quantity and price!",
-          400,
-        );
-      }
-
-      // Prefer the exact amounts recorded by closeTradeOrder.
-      // Use quantity-based proportions only for legacy sell records.
-      const principalClosed = toNumber(
-        execution.amount,
-        oldPrincipal * quantityRatio,
+      position = await positionSellService.execute(
+        trade,
+        position,
+        session,
+        redistributeTradeExtra,
       );
-
-      const costClosed = toNumber(
-        execution.positionCost,
-        oldCost * quantityRatio,
-      );
-
-      const debtClosed = toNumber(
-        execution.marginDebt,
-        oldDebt * quantityRatio,
-      );
-
-      const extraClosed = toNumber(extra, oldExtra * quantityRatio);
-
-      const tolerance = 0.0001;
-
-      if (
-        principalClosed < 0 ||
-        costClosed < 0 ||
-        debtClosed < 0 ||
-        extraClosed < 0 ||
-        principalClosed > oldPrincipal + tolerance ||
-        costClosed > oldCost + tolerance ||
-        debtClosed > oldDebt + tolerance ||
-        extraClosed > oldExtra + tolerance
-      ) {
-        throw new CustomError(
-          "Closed accounting amounts exceed the remaining position!",
-          400,
-        );
-      }
-
-      const remainingQuantity = isFullClose
-        ? 0
-        : Math.max(0, oldQuantity - actualSellQuantity);
-
-      const remainingPrincipal = isFullClose
-        ? 0
-        : Math.max(0, oldPrincipal - principalClosed);
-
-      const remainingCost = isFullClose ? 0 : Math.max(0, oldCost - costClosed);
-
-      const remainingDebt = isFullClose ? 0 : Math.max(0, oldDebt - debtClosed);
-
-      const remainingExtra = isFullClose
-        ? 0
-        : Math.max(0, oldExtra - extraClosed);
-
-      const remainingBaseValue = remainingQuantity * sellPrice;
-
-      const realizedProfit = sellMarketValue - costClosed + extraClosed;
-
-      const closedAt = new Date();
-
-      position.quantity = remainingQuantity;
-      position.amountInvested = remainingPrincipal;
-      position.positionCost = remainingCost;
-      position.marginDebt = remainingDebt;
-
-      position.averageEntryPrice =
-        remainingQuantity > 0 ? remainingCost / remainingQuantity : 0;
-
-      position.performance.currentPrice = sellPrice;
-      position.performance.currentBaseValue = remainingBaseValue;
-      position.performance.currentValue = remainingBaseValue + remainingExtra;
-
-      position.performance.extra = remainingExtra;
-
-      if (isFullClose) {
-        position.status = "closed";
-        position.closedAt = closedAt;
-
-        // Preserve the realized P/L on the closed position.
-        position.performance.totalReturn = realizedProfit;
-
-        position.performance.totalReturnPercent =
-          principalClosed > 0 ? (realizedProfit / principalClosed) * 100 : 0;
-      } else {
-        position.performance.totalReturn =
-          remainingBaseValue - remainingCost + remainingExtra;
-
-        position.performance.totalReturnPercent =
-          remainingPrincipal > 0
-            ? (position.performance.totalReturn / remainingPrincipal) * 100
-            : 0;
-      }
-
-      if (!position.partialCloses) position.partialCloses = [];
-
-      position.partialCloses.push({
-        percentClosed: Number(
-          ((actualSellQuantity / oldQuantity) * 100).toFixed(4),
-        ),
-        quantityClosed: actualSellQuantity,
-        principalClosed,
-        positionCostClosed: costClosed,
-        marginDebtClosed: debtClosed,
-        marketValueClosed: sellMarketValue,
-        extraClosed,
-
-        proceeds: sellMarketValue + extraClosed,
-        marginDebtRepaid: debtClosed,
-        netWalletCredit: sellMarketValue + extraClosed - debtClosed,
-
-        marketProfitClosed: sellMarketValue - costClosed,
-        profitLossClosed: realizedProfit,
-        closedAt,
-
-        remainingQuantity,
-        remainingPrincipal,
-        remainingPositionCost: remainingCost,
-        remainingMarginDebt: remainingDebt,
-        remainingExtra,
-
-        remainingProfitLoss: isFullClose
-          ? 0
-          : remainingBaseValue - remainingCost + remainingExtra,
-
-        priceAtClose: sellPrice,
-      });
-
-      if (!position.history) position.history = [];
-
-      position.history.push({
-        action: isFullClose ? "close" : "remove",
-        tradeId: trade._id,
-        quantity: actualSellQuantity,
-        amount: principalClosed,
-        positionAmount: sellMarketValue,
-        marginDebt: debtClosed,
-        price: sellPrice,
-        extra: extraClosed,
-        profitLoss: realizedProfit,
-        timestamp: closedAt,
-      });
-
-      await position.save(session ? { session } : {});
-
-      // Redistribute only the remaining bonus among open buy trades.
-      if (!isFullClose) {
-        await this.redistributeTradeExtra(position, session);
-      }
     } else {
       throw new CustomError("Unsupported position order type!", 400);
     }
@@ -890,155 +350,11 @@ class PositionService {
   }
 
   async updatePositionPerformance(position, currentPrice, session = null) {
-    const price = Number(currentPrice);
-
-    if (!Number.isFinite(price) || price <= 0) {
-      throw new CustomError("Invalid current price!", 400);
-    }
-
-    const quantity = Number(position.quantity ?? 0);
-    const principal = Number(position.amountInvested ?? 0);
-    const currentExtra = Number(position.performance?.extra ?? 0);
-
-    if (
-      !Number.isFinite(quantity) ||
-      quantity < 0 ||
-      !Number.isFinite(principal) ||
-      principal < 0 ||
-      !Number.isFinite(currentExtra) ||
-      currentExtra < 0
-    ) {
-      throw new CustomError("Position has invalid performance values!", 400);
-    }
-
-    let positionCost = Number(position.positionCost);
-
-    if (!Number.isFinite(positionCost) || positionCost <= 0) {
-      const averageEntryPrice = Number(position.averageEntryPrice);
-
-      if (
-        Number.isFinite(averageEntryPrice) &&
-        averageEntryPrice > 0 &&
-        quantity > 0
-      ) {
-        positionCost = quantity * averageEntryPrice;
-      }
-    }
-
-    // Fallback 2: reconstruct entry cost from the original buy trades.
-    if (
-      (!Number.isFinite(positionCost) || positionCost <= 0) &&
-      quantity > 0 &&
-      position.tradeIds?.length
-    ) {
-      let tradesQuery = Trade.find({
-        _id: { $in: position.tradeIds },
-        orderType: "buy",
-      });
-
-      if (session) tradesQuery = tradesQuery.session(session);
-
-      const originalTrades = await tradesQuery;
-
-      let costTotal = 0;
-      let quantityTotal = 0;
-
-      for (const trade of originalTrades) {
-        const tradeQuantity = Number(trade.execution?.quantity ?? 0);
-        const savedCost = Number(trade.execution?.positionCost ?? 0);
-        const savedExposure = Number(trade.execution?.positionAmount ?? 0);
-        const entryPrice = Number(trade.execution?.price ?? 0);
-        const principalAmount = Number(trade.execution?.amount ?? 0);
-
-        if (!Number.isFinite(tradeQuantity) || tradeQuantity <= 0) {
-          continue;
-        }
-
-        const entryCost =
-          Number.isFinite(savedCost) && savedCost > 0
-            ? savedCost
-            : Number.isFinite(savedExposure) && savedExposure > 0
-              ? savedExposure
-              : Number.isFinite(entryPrice) && entryPrice > 0
-                ? tradeQuantity * entryPrice
-                : principalAmount;
-
-        if (!Number.isFinite(entryCost) || entryCost <= 0) {
-          continue;
-        }
-
-        costTotal += entryCost;
-        quantityTotal += tradeQuantity;
-      }
-
-      if (costTotal > 0 && quantityTotal > 0) {
-        positionCost = (costTotal / quantityTotal) * quantity;
-      }
-    }
-
-    // Last-resort legacy fallback. Missing historical entry data means
-    // we assume zero market P/L until a proper basis can be recovered.
-    if ((!Number.isFinite(positionCost) || positionCost <= 0) && quantity > 0) {
-      positionCost = quantity * price;
-    }
-
-    if (quantity > 0 && (!Number.isFinite(positionCost) || positionCost <= 0)) {
-      throw new CustomError("Unable to determine position entry cost!", 400);
-    }
-
-    const currentBaseValue = quantity * price;
-    const currentValue = currentBaseValue + currentExtra;
-
-    // Debt is intentionally excluded from P/L.
-    const marketProfit = currentBaseValue - positionCost;
-    const totalReturn = marketProfit + currentExtra;
-
-    const totalReturnPercent =
-      principal > 0 ? (totalReturn / principal) * 100 : 0;
-
-    const previousValue = Number(
-      position.performance?.currentValue ?? currentValue,
+    return positionPerformanceService.updatePositionPerformance(
+      position,
+      currentPrice,
+      session,
     );
-
-    const previousBaseValue = Number(
-      position.performance?.currentBaseValue ?? currentBaseValue,
-    );
-
-    const todayReturn =
-      currentValue -
-      (Number.isFinite(previousValue) ? previousValue : currentValue);
-
-    const todayReturnPercent =
-      previousValue > 0 ? (todayReturn / previousValue) * 100 : 0;
-
-    if (!position.performance) position.performance = {};
-
-    // Persist recovered cost basis so the fallback is not needed next time.
-    if (quantity > 0) {
-      position.positionCost = positionCost;
-      position.averageEntryPrice = positionCost / quantity;
-    }
-
-    position.performance.currentBaseValue = currentBaseValue;
-    position.performance.currentValue = currentValue;
-    position.performance.currentPrice = price;
-    position.performance.extra = currentExtra;
-
-    position.performance.totalReturn = totalReturn;
-    position.performance.totalReturnPercent = totalReturnPercent;
-
-    position.performance.todayReturn = todayReturn;
-    position.performance.todayReturnPercent = todayReturnPercent;
-
-    position.performance.todayMarketReturn =
-      currentBaseValue -
-      (Number.isFinite(previousBaseValue)
-        ? previousBaseValue
-        : currentBaseValue);
-
-    await position.save(session ? { session } : {});
-
-    return position;
   }
 
   async getUserPositionSummary(userId) {

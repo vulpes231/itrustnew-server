@@ -34,6 +34,10 @@ const walletSchema = new Schema(
       type: Number,
       default: 0,
     },
+    maxLeverage: {
+      type: Number,
+      default: 1,
+    },
     totalInvested: {
       type: Number,
       default: 0,

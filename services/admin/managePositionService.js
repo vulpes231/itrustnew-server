@@ -5,7 +5,7 @@ const portfolioService = require("../user/portfolioService");
 const Wallet = require("../../models/Wallet");
 const Asset = require("../../models/Asset");
 const Trade = require("../../models/Trade");
-const positionService = require("../user/positionService");
+
 const User = require("../../models/User");
 const walletSnapshotService = require("../user/walletSnapshotService");
 
@@ -20,6 +20,8 @@ const {
   validateMarketPrice,
   requireFiniteNumber,
 } = require("../../utils/trading/tradeValidation");
+const positionExtraService = require("../trading/positions/positionExtraService");
+const positionCloseAccountingService = require("../trading/positions/positionCloseAccountingService");
 
 class ManagePositionService {
   async fetchAllPositions(queryData) {
@@ -234,47 +236,46 @@ class ManagePositionService {
           extra: tradeExtra,
         });
 
-        trade.status = "closed";
-        trade.closedAt = new Date();
-
-        trade.performance = {
-          ...(trade.performance?.toObject?.() ?? trade.performance ?? {}),
+        positionCloseAccountingService.applyFullTradeClose({
+          trade,
           currentPrice,
-          currentBaseValue: tradeBaseValue,
-          currentValue: tradeBaseValue + tradeExtra,
-          totalReturn: tradeProfit,
+          tradeBaseValue,
+          tradeExtra,
+          tradeProfit,
           totalReturnPercent: calculateReturnPercent({
             profit: tradeProfit,
             principal: tradePrincipal,
           }),
-        };
-
-        trade.markModified("performance");
+          closedAt: new Date(),
+        });
 
         await trade.save({ session });
       }
 
-      wallet.balance.available = availableBalance + netProceeds;
-      wallet.balance.total = totalBalance + realizedProfit;
+      const settlement =
+        positionCloseAccountingService.calculateSettlementBalances({
+          currentAvailable: availableBalance,
+          currentTotal: totalBalance,
+          settledCash: netProceeds,
+          settledProfitLoss: realizedProfit,
+        });
+
+      wallet.balance.available = settlement.available;
+      wallet.balance.total = settlement.total;
 
       wallet.markModified("balance");
 
       await wallet.save({ session });
 
-      // Update and close the position.
-      position.status = "closed";
-      position.closedAt = new Date();
-
-      position.performance = {
-        ...(position.performance?.toObject?.() ?? position.performance ?? {}),
+      positionCloseAccountingService.applyFullyLiquidatedPositionState({
+        position,
         currentPrice,
         currentBaseValue,
-        currentValue: currentBaseValue + extra,
-        totalReturn: realizedProfit,
+        extra,
+        realizedProfit,
         totalReturnPercent,
-      };
-
-      position.markModified("performance");
+        closedAt: new Date(),
+      });
 
       await position.save({ session });
 
@@ -402,383 +403,115 @@ class ManagePositionService {
       const positionQuantity = Number(position.quantity);
       const positionExtra = Number(position.performance?.extra ?? 0);
 
-      if (
-        !Number.isFinite(positionQuantity) ||
-        positionQuantity <= 0 ||
-        !Number.isFinite(positionExtra) ||
-        positionExtra < 0
-      ) {
-        throw new CustomError("Position has invalid accounting values", 400);
-      }
+      const { closeRatio, isFullClose, remainingRatio } =
+        positionCloseAccountingService.calculateCloseRatio({
+          requestedAmount,
+          positionQuantity,
+          currentPrice,
+          positionExtra,
+          epsilon: EPSILON,
+        });
 
-      const positionBaseValue = positionQuantity * currentPrice;
-      const totalPositionValue = positionBaseValue + positionExtra;
-
-      if (!Number.isFinite(totalPositionValue) || totalPositionValue <= 0) {
-        throw new CustomError("Position has no valid close value", 400);
-      }
-
-      if (requestedAmount > totalPositionValue + 0.01) {
-        throw new CustomError(
-          `Amount exceeds the current position value of ${totalPositionValue.toFixed(2)}`,
-          400,
-        );
-      }
-
-      const effectiveAmount = Math.min(requestedAmount, totalPositionValue);
-
-      // The requested amount is a percentage of market value + bonus.
-      let closeRatio =
-        effectiveAmount >= totalPositionValue - 0.01
-          ? 1
-          : effectiveAmount / totalPositionValue;
-
-      if (closeRatio >= 1 - EPSILON) {
-        closeRatio = 1;
-      }
-
-      const isFullClose = closeRatio === 1;
-      const remainingRatio = 1 - closeRatio;
       const now = new Date();
 
-      let quantityClosed = 0;
-      let principalClosed = 0;
-      let positionCostClosed = 0;
-      let marginDebtRepaid = 0;
-      let baseValueClosed = 0;
-      let extraClosed = 0;
-      let cashReturned = 0;
-      let realizedProfitLoss = 0;
-
-      let remainingQuantity = 0;
-      let remainingPrincipal = 0;
-      let remainingPositionCost = 0;
-      let remainingMarginDebt = 0;
-      let remainingBaseValue = 0;
-      let remainingExtra = 0;
+      const tradeCloseResults = [];
 
       const closedTradesIds = [];
 
       for (const trade of trades) {
-        const tradeQuantity = Number(trade.execution?.quantity);
-        const tradePrincipal = Number(trade.execution?.amount);
-        const tradeCost = Number(
-          trade.execution?.positionCost ??
-            trade.execution?.positionAmount ??
-            trade.execution?.amount,
-        );
-        const tradeDebt = Number(trade.execution?.marginDebt ?? 0);
-        const tradeBonus = Number(trade.extra ?? 0);
-        const originalPositionAmount = Number(
-          trade.execution?.positionAmount ?? tradeCost,
-        );
+        const tradeClose = positionCloseAccountingService.calculateTradeClose({
+          trade,
+          currentPrice,
+          closeRatio,
+          remainingRatio,
+          isFullClose,
+          round,
+        });
 
-        if (
-          !Number.isFinite(tradeQuantity) ||
-          tradeQuantity <= 0 ||
-          !Number.isFinite(tradePrincipal) ||
-          tradePrincipal < 0 ||
-          !Number.isFinite(tradeCost) ||
-          tradeCost < 0 ||
-          !Number.isFinite(tradeDebt) ||
-          tradeDebt < 0 ||
-          !Number.isFinite(tradeBonus) ||
-          tradeBonus < 0
-        ) {
-          throw new CustomError(
-            `Invalid execution values for trade ${trade._id}`,
-            400,
-          );
-        }
-
-        const tradeBaseValue = tradeQuantity * currentPrice;
-
-        // Apply the same close percentage to every accounting component.
-        const actualQuantityRemaining = isFullClose
-          ? 0
-          : round(tradeQuantity * remainingRatio);
-
-        const actualPrincipalRemaining = isFullClose
-          ? 0
-          : round(tradePrincipal * remainingRatio);
-
-        const actualCostRemaining = isFullClose
-          ? 0
-          : round(tradeCost * remainingRatio);
-
-        const actualDebtRemaining = isFullClose
-          ? 0
-          : round(tradeDebt * remainingRatio);
-
-        const actualBaseRemaining = isFullClose
-          ? 0
-          : round(tradeBaseValue * remainingRatio);
-
-        const actualExtraRemaining = isFullClose
-          ? 0
-          : round(tradeBonus * remainingRatio);
-
-        const tradeQuantityClosed = round(
-          tradeQuantity - actualQuantityRemaining,
-        );
-        const tradePrincipalClosed = round(
-          tradePrincipal - actualPrincipalRemaining,
-        );
-        const tradeCostClosed = round(tradeCost - actualCostRemaining);
-        const tradeDebtClosed = round(tradeDebt - actualDebtRemaining);
-        const tradeBaseClosed = round(tradeBaseValue - actualBaseRemaining);
-        const tradeExtraClosed = round(tradeBonus - actualExtraRemaining);
-
-        const tradeCashReturned = round(
-          tradeBaseClosed - tradeDebtClosed + tradeExtraClosed,
-        );
-
-        const tradeRealizedProfit = round(
-          tradeBaseClosed - tradeCostClosed + tradeExtraClosed,
-        );
-
-        if (
-          !Number.isFinite(tradeCashReturned) ||
-          tradeCashReturned < -0.01 ||
-          !Number.isFinite(tradeRealizedProfit)
-        ) {
-          throw new CustomError(
-            `Invalid closing proceeds for trade ${trade._id}`,
-            400,
-          );
-        }
-
-        trade.performance = trade.performance ?? {};
-
-        if (isFullClose) {
-          trade.status = "closed";
-          trade.closedAt = now;
-          trade.closeReason = "admin_close";
-
-          trade.execution.quantity = 0;
-          trade.execution.amount = 0;
-          trade.execution.positionCost = 0;
-          trade.execution.marginDebt = 0;
-
-          // Keep positionAmount as historical entry exposure.
-          trade.execution.positionAmount = originalPositionAmount;
-
-          trade.extra = 0;
-
-          trade.performance.currentPrice = currentPrice;
-          trade.performance.currentBaseValue = 0;
-          trade.performance.currentValue = 0;
-          trade.performance.totalReturn = tradeRealizedProfit;
-          trade.performance.totalReturnPercent =
-            tradePrincipal > 0
-              ? round((tradeRealizedProfit / tradePrincipal) * 100)
-              : 0;
-
-          closedTradesIds.push(trade._id);
-        } else {
-          trade.execution.quantity = actualQuantityRemaining;
-          trade.execution.amount = actualPrincipalRemaining;
-          trade.execution.positionCost = actualCostRemaining;
-          trade.execution.marginDebt = actualDebtRemaining;
-
-          // Do not replace original entry exposure with remaining cost basis.
-          trade.execution.positionAmount = originalPositionAmount;
-
-          trade.extra = actualExtraRemaining;
-
-          const remainingProfit =
-            actualBaseRemaining - actualCostRemaining + actualExtraRemaining;
-
-          trade.performance.currentPrice = currentPrice;
-          trade.performance.currentBaseValue = actualBaseRemaining;
-          trade.performance.currentValue =
-            actualBaseRemaining + actualExtraRemaining;
-          trade.performance.totalReturn = round(remainingProfit);
-          trade.performance.totalReturnPercent =
-            actualPrincipalRemaining > 0
-              ? round((remainingProfit / actualPrincipalRemaining) * 100)
-              : 0;
-
-          trade.performance.todayMarketReturn =
-            (Number(trade.performance.todayMarketReturn) || 0) * remainingRatio;
-
-          trade.performance.todayExtra =
-            (Number(trade.performance.todayExtra) || 0) * remainingRatio;
-
-          trade.performance.todayReturn =
-            trade.performance.todayMarketReturn + trade.performance.todayExtra;
-
-          trade.performance.todayReturnPercent =
-            actualPrincipalRemaining > 0
-              ? round(
-                  (trade.performance.todayReturn / actualPrincipalRemaining) *
-                    100,
-                )
-              : 0;
-
-          if (!Array.isArray(trade.partialCloses)) {
-            trade.partialCloses = [];
-          }
-
-          trade.partialCloses.push({
-            percentClosed: closeRatio * 100,
-            principalClosed: tradePrincipalClosed,
-            profitLossClosed: tradeRealizedProfit,
-            closedAt: now,
-            remainingPrincipal: actualPrincipalRemaining,
-            remainingProfitLoss: round(remainingProfit),
+        const { closedTradeId } =
+          positionCloseAccountingService.applyTradeClose({
+            trade,
+            tradeClose,
+            currentPrice,
+            closeRatio,
+            remainingRatio,
+            isFullClose,
+            now,
+            round,
           });
+
+        if (closedTradeId) {
+          closedTradesIds.push(closedTradeId);
         }
 
         await trade.save({ session });
 
-        quantityClosed += tradeQuantityClosed;
-        principalClosed += tradePrincipalClosed;
-        positionCostClosed += tradeCostClosed;
-        marginDebtRepaid += tradeDebtClosed;
-        baseValueClosed += tradeBaseClosed;
-        extraClosed += tradeExtraClosed;
-        cashReturned += tradeCashReturned;
-        realizedProfitLoss += tradeRealizedProfit;
-
-        remainingQuantity += actualQuantityRemaining;
-        remainingPrincipal += actualPrincipalRemaining;
-        remainingPositionCost += actualCostRemaining;
-        remainingMarginDebt += actualDebtRemaining;
-        remainingBaseValue += actualBaseRemaining;
-        remainingExtra += actualExtraRemaining;
+        tradeCloseResults.push(tradeClose);
       }
 
-      quantityClosed = round(quantityClosed);
-      principalClosed = round(principalClosed);
-      positionCostClosed = round(positionCostClosed);
-      marginDebtRepaid = round(marginDebtRepaid);
-      baseValueClosed = round(baseValueClosed);
-      extraClosed = round(extraClosed);
-      cashReturned = round(cashReturned);
-      realizedProfitLoss = round(realizedProfitLoss);
+      const {
+        quantityClosed,
+        principalClosed,
+        positionCostClosed,
+        marginDebtRepaid,
+        baseValueClosed,
+        extraClosed,
+        cashReturned,
+        realizedProfitLoss,
 
-      remainingQuantity = round(remainingQuantity);
-      remainingPrincipal = round(remainingPrincipal);
-      remainingPositionCost = round(remainingPositionCost);
-      remainingMarginDebt = round(remainingMarginDebt);
-      remainingBaseValue = round(remainingBaseValue);
-      remainingExtra = round(remainingExtra);
+        remainingQuantity,
+        remainingPrincipal,
+        remainingPositionCost,
+        remainingMarginDebt,
+        remainingBaseValue,
+        remainingExtra,
 
-      const settledCash = round(Math.max(0, cashReturned));
-      const settledProfitLoss = realizedProfitLoss;
+        settledCash,
+        settledProfitLoss,
+      } = positionCloseAccountingService.aggregateTradeCloses(
+        tradeCloseResults,
+        round,
+      );
 
       const isAutoPlan = position.wallet?.slug === "auto";
 
-      if (isAutoPlan) {
-        const user = await User.findById(position.userId).session(session);
+      await positionCloseAccountingService.applySettlement({
+        isAutoPlan,
+        position,
+        wallet,
+        settledCash,
+        settledProfitLoss,
+        marginDebtRepaid,
+        session,
+      });
 
-        if (!user) {
-          throw new CustomError("User not found for auto-plan settlement", 404);
-        }
-
-        const activePlan = user.activePlans?.find(
-          (plan) =>
-            String(plan.planId) === String(position.planId) &&
-            plan.status === "active",
-        );
-
-        if (!activePlan) {
-          throw new CustomError("Active plan not found for this position", 409);
-        }
-
-        activePlan.balance = activePlan.balance ?? {};
-        activePlan.balance.available =
-          (Number(activePlan.balance.available) || 0) + settledCash;
-
-        activePlan.balance.total =
-          (Number(activePlan.balance.total) || 0) + settledProfitLoss;
-
-        if (activePlan.balance.available < -0.01) {
-          throw new CustomError(
-            "Auto-plan does not have sufficient funds to settle this close",
-            409,
-          );
-        }
-
-        await user.save({ session });
-      } else {
-        wallet.balance = wallet.balance ?? {};
-
-        wallet.balance.available =
-          (Number(wallet.balance.available) || 0) + settledCash;
-
-        wallet.balance.total =
-          (Number(wallet.balance.total) || 0) + settledProfitLoss;
-
-        if (wallet.marginDebt !== undefined) {
-          wallet.marginDebt = Math.max(
-            0,
-            (Number(wallet.marginDebt) || 0) - marginDebtRepaid,
-          );
-        }
-
-        await wallet.save({ session });
-      }
-
-      // Rebuild the aggregate position from its remaining open trades.
-      position.quantity = remainingQuantity;
-      position.amountInvested = remainingPrincipal;
-      position.positionCost = remainingPositionCost;
-      position.marginDebt = remainingMarginDebt;
-
-      position.performance = position.performance ?? {};
-      position.performance.currentPrice = currentPrice;
-      position.performance.currentBaseValue = remainingBaseValue;
-      position.performance.extra = remainingExtra;
-      position.performance.currentValue = remainingBaseValue + remainingExtra;
-      position.performance.totalReturn =
-        remainingBaseValue - remainingPositionCost + remainingExtra;
-      position.performance.totalReturnPercent =
-        remainingPrincipal > 0
-          ? round((position.performance.totalReturn / remainingPrincipal) * 100)
-          : 0;
-
-      position.performance.todayMarketReturn =
-        (Number(position.performance.todayMarketReturn) || 0) * remainingRatio;
-
-      position.performance.todayExtra =
-        (Number(position.performance.todayExtra) || 0) * remainingRatio;
-
-      position.performance.todayReturn =
-        position.performance.todayMarketReturn +
-        position.performance.todayExtra;
-
-      position.performance.todayReturnPercent =
-        remainingPrincipal > 0
-          ? round((position.performance.todayReturn / remainingPrincipal) * 100)
-          : 0;
+      positionCloseAccountingService.applyRemainingPositionState({
+        position,
+        currentPrice,
+        remainingQuantity,
+        remainingPrincipal,
+        remainingPositionCost,
+        remainingMarginDebt,
+        remainingBaseValue,
+        remainingExtra,
+        remainingRatio,
+        round,
+      });
 
       const noRemainingExposure =
-        isFullClose ||
-        hasNoRemainingExposure({
-          quantity: remainingQuantity,
-          principal: remainingPrincipal,
-          positionCost: remainingPositionCost,
-          marginDebt: remainingMarginDebt,
-          currentBaseValue: remainingBaseValue,
-          extra: remainingExtra,
+        positionCloseAccountingService.applyPositionCloseState({
+          position,
+          isFullClose,
+          remainingQuantity,
+          remainingPrincipal,
+          remainingPositionCost,
+          remainingMarginDebt,
+          remainingBaseValue,
+          remainingExtra,
+          now,
         });
 
-      if (noRemainingExposure) {
-        position.status = "closed";
-        position.closedAt = now;
-        position.closeReason = "admin_close";
-
-        position.quantity = 0;
-        position.amountInvested = 0;
-        position.positionCost = 0;
-        position.marginDebt = 0;
-
-        position.performance.currentBaseValue = 0;
-        position.performance.currentValue = 0;
-        position.performance.extra = 0;
-      } else {
+      if (!noRemainingExposure) {
         if (!Array.isArray(position.partialCloses)) {
           position.partialCloses = [];
         }
@@ -795,52 +528,20 @@ class ManagePositionService {
 
       await position.save({ session });
 
-      const sellTradeRecord = {
-        userId: position.userId,
-        asset: position.asset,
-        planId: position.planId,
-        assetType: position.asset.type,
-        orderType: "sell",
-        wallet: position.wallet,
-
-        execution: {
-          price: currentPrice,
-          quantity: quantityClosed,
-          amount: principalClosed,
-          positionAmount: baseValueClosed,
-          positionCost: positionCostClosed,
-          marginDebt: marginDebtRepaid,
-          leverage: Number(position.leverage) || 1,
-        },
-
-        targets: {
-          takeProfit: null,
-          stopLoss: null,
-          entryPoint: position.averageEntryPrice,
-          exitPoint: currentPrice,
-        },
-
-        performance: {
-          currentBaseValue: baseValueClosed,
-          currentValue: baseValueClosed + extraClosed,
+      const sellTradeRecord =
+        positionCloseAccountingService.buildSellTradeRecord({
+          position,
           currentPrice,
-          totalReturn: settledProfitLoss,
-          totalReturnPercent:
-            principalClosed > 0
-              ? round((settledProfitLoss / principalClosed) * 100)
-              : 0,
-          todayReturn: 0,
-          todayReturnPercent: 0,
-        },
-
-        status: "closed",
-        closedAt: now,
-        closeReason: "admin_close",
-        extra: extraClosed,
-        fullname: position.fullname,
-        positionId: position._id,
-        closedTradesIds,
-      };
+          quantityClosed,
+          principalClosed,
+          baseValueClosed,
+          positionCostClosed,
+          marginDebtRepaid,
+          extraClosed,
+          settledProfitLoss,
+          round,
+          now,
+        });
 
       const [sellTrade] = await Trade.create([sellTradeRecord], { session });
 
@@ -1040,109 +741,12 @@ class ManagePositionService {
               ? (position.performance.todayReturn / amountInvested) * 100
               : 0;
 
-          const trades = await Trade.find({
-            _id: { $in: position.tradeIds || [] },
-            userId: position.userId,
-            "asset.assetId": position.asset.assetId,
-            "wallet.id": position.wallet.id,
-            orderType: "buy",
-            status: "open",
-          }).session(session);
-
-          if (trades.length === 0) {
-            throw new CustomError(
-              "No open buy trades found to allocate the position bonus",
-              409,
-            );
-          }
-
-          const totalInvested = trades.reduce(
-            (sum, trade) =>
-              sum + Math.max(0, Number(trade.execution?.amount) || 0),
-            0,
+          await positionExtraService.updateTradeExtrasForAdmin(
+            position,
+            parsedExtra,
+            currentPrice,
+            session,
           );
-
-          let allocatedExtra = 0;
-
-          for (let index = 0; index < trades.length; index++) {
-            const trade = trades[index];
-
-            trade.performance = trade.performance ?? {};
-
-            const tradeAmount = Math.max(
-              0,
-              Number(trade.execution?.amount) || 0,
-            );
-
-            let newTradeExtra;
-
-            if (index === trades.length - 1) {
-              // Assign the remainder to avoid cumulative allocation drift.
-              newTradeExtra = round(parsedExtra - allocatedExtra);
-            } else if (totalInvested > 0) {
-              newTradeExtra = round(
-                parsedExtra * (tradeAmount / totalInvested),
-              );
-
-              allocatedExtra += newTradeExtra;
-            } else {
-              newTradeExtra = round(parsedExtra / trades.length);
-              allocatedExtra += newTradeExtra;
-            }
-
-            const tradeQuantity = Number(trade.execution?.quantity) || 0;
-
-            const tradePrice =
-              Number(trade.performance.currentPrice) ||
-              Number(trade.execution?.price) ||
-              currentPrice;
-
-            const tradeBaseValue = tradeQuantity * tradePrice;
-
-            const tradePositionCost =
-              Number(trade.execution?.positionCost) ||
-              Number(trade.execution?.amount) *
-                (Number(trade.execution?.leverage) || 1);
-
-            const oldTradeExtra = Number(trade.extra) || 0;
-            const tradeExtraDifference = newTradeExtra - oldTradeExtra;
-
-            // Bonus is independent of leverage.
-            trade.extra = newTradeExtra;
-
-            trade.performance.currentPrice = tradePrice;
-            trade.performance.currentBaseValue = tradeBaseValue;
-            trade.performance.currentValue = tradeBaseValue + newTradeExtra;
-
-            trade.performance.totalReturn =
-              tradeBaseValue - tradePositionCost + newTradeExtra;
-
-            trade.performance.totalReturnPercent =
-              tradeAmount > 0
-                ? (trade.performance.totalReturn / tradeAmount) * 100
-                : 0;
-
-            trade.performance.todayExtra =
-              (Number(trade.performance.todayExtra) || 0) +
-              tradeExtraDifference;
-
-            trade.performance.todayMarketReturn =
-              Number(trade.performance.todayMarketReturn) || 0;
-
-            trade.performance.todayReturn =
-              trade.performance.todayMarketReturn +
-              trade.performance.todayExtra;
-
-            trade.performance.todayReturnPercent =
-              tradeAmount > 0
-                ? (trade.performance.todayReturn / tradeAmount) * 100
-                : 0;
-
-            // Do not change quantity, leverage, positionAmount, positionCost,
-            // marginDebt, or user-funded principal when editing bonus.
-            await trade.save({ session });
-          }
-
           shouldCreateSnapshots = true;
 
           snapshotMetadata = {

@@ -107,6 +107,38 @@ class ManageWalletService {
       );
     }
   }
+
+  async updateMaxLeverage(formData) {
+    const { leverage, walletId } = formData;
+
+    if (!leverage) {
+      throw new CustomError("Maximum leverage required!", 400);
+    }
+
+    try {
+      const wallet = await Wallet.findById(walletId);
+
+      if (!wallet) {
+        throw new CustomError("Wallet not found!", 404);
+      }
+
+      wallet.maxLeverage = leverage;
+
+      await wallet.save();
+
+      return {
+        success: true,
+        maxLeverage: wallet.maxLeverage,
+      };
+    } catch (error) {
+      if (error instanceof CustomError) throw error;
+
+      throw new CustomError(
+        error.message || "Unable to perform operation",
+        error.statusCode || 500,
+      );
+    }
+  }
 }
 
 module.exports = new ManageWalletService();

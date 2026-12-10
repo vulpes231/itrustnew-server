@@ -42,6 +42,36 @@ const tradeSchema = new Schema(
       enum: ["buy", "sell"],
       required: true,
     },
+    orderStatus: {
+      type: String,
+      enum: ["pending", "executed", "cancelled", "expired"],
+      default: "executed",
+      index: true,
+    },
+    executionType: {
+      type: String,
+      enum: ["market", "leverage", "stoploss", "takeprofit", "limit"],
+      default: "market",
+      index: true,
+    },
+    orderDates: {
+      placedAt: {
+        type: Date,
+        default: Date.now,
+      },
+      executedAt: {
+        type: Date,
+        default: null,
+      },
+      cancelledAt: {
+        type: Date,
+        default: null,
+      },
+      expiresAt: {
+        type: Date,
+        default: null,
+      },
+    },
 
     wallet: {
       id: { type: Schema.Types.ObjectId, ref: "Wallet" },

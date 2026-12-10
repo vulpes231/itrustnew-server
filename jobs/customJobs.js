@@ -15,6 +15,7 @@ const COIN_GECKO_API_URL = "https://api.coingecko.com/api/v3";
 const VS_CURRENCY = "usd";
 const REQUEST_DELAY = 6500;
 const tierService = require("../services/user/tierService");
+const limitOrderService = require("../services/user/limitOrderService");
 
 async function runTierJob() {
   const startedAt = Date.now();
@@ -84,9 +85,10 @@ async function runTierJob() {
 
 async function updateAssetsData() {
   console.log("Starting asset data update...");
-  const startTime = Date.now();
 
+  const startTime = Date.now();
   const results = {};
+  const updatedAssets = [];
 
   for (const [type, updater] of [
     ["crypto", updateCryptoAssets],
@@ -95,18 +97,57 @@ async function updateAssetsData() {
   ]) {
     try {
       results[type] = await updater();
+      updatedAssets.push(...(results[type].updatedAssets || []));
     } catch (error) {
       console.error(`[ASSET] ${type} updater failed:`, error.message);
-      results[type] = { updatedCount: 0, errorCount: -1 };
+
+      results[type] = {
+        updatedCount: 0,
+        errorCount: -1,
+        updatedAssets: [],
+      };
     }
   }
 
   console.log("[ASSET] Update summary:", results);
+
   console.log(
     `[ASSET] Finished in ${((Date.now() - startTime) / 1000).toFixed(2)}s`,
   );
 
-  return results;
+  const orderResults =
+    await limitOrderService.executeEligibleOrders(updatedAssets);
+
+  const executedCount = orderResults.filter(
+    (result) => result.status === "executed",
+  ).length;
+
+  const cancelledCount = orderResults.filter(
+    (result) => result.status === "cancelled",
+  ).length;
+
+  const failedCount = orderResults.filter(
+    (result) => result.status === "failed",
+  ).length;
+
+  console.log("[LIMIT ORDERS] Processing summary:", {
+    total: orderResults.length,
+    executed: executedCount,
+    cancelled: cancelledCount,
+    failed: failedCount,
+  });
+
+  console.log(
+    `[ASSET + LIMIT ORDERS] Total runtime: ${(
+      (Date.now() - startTime) /
+      1000
+    ).toFixed(2)}s`,
+  );
+  return {
+    results,
+    updatedAssets,
+    orderResults,
+  };
 }
 
 async function updateCryptoAssets() {
@@ -167,6 +208,7 @@ async function updateCryptoAssets() {
 
     let updatedCount = 0;
     let errorCount = 0;
+    const updatedAssets = [];
 
     const BATCH_SIZE = 30;
 
@@ -189,6 +231,8 @@ async function updateCryptoAssets() {
 
         updatedCount += result.updatedCount;
         errorCount += result.errorCount;
+
+        updatedAssets.push(...result.updatedAssets);
 
         console.log(
           `[CRYPTO] Batch ${batchNumber} result: ` +
@@ -220,6 +264,7 @@ async function updateCryptoAssets() {
     return {
       updatedCount,
       errorCount,
+      updatedAssets,
       missingApiIdCount: missingApiIdAssets.length,
       duplicateApiIdCount: duplicateApiIdAssets.length,
     };
@@ -285,6 +330,8 @@ async function updateStockAssets() {
     let updatedCount = 0;
     let errorCount = missingSymbols.length;
 
+    const updatedAssets = [];
+
     for (let i = 0; i < symbols.length; i += STOCK_BATCH_SIZE) {
       const batch = symbols.slice(i, i + STOCK_BATCH_SIZE);
       const batchNumber = Math.floor(i / STOCK_BATCH_SIZE) + 1;
@@ -304,6 +351,8 @@ async function updateStockAssets() {
 
         updatedCount += result.updatedCount;
         errorCount += result.errorCount;
+
+        updatedAssets.push(...(result.updatedAssets || []));
 
         console.log(
           `[STOCK] Batch ${batchNumber}: ` +
@@ -330,7 +379,7 @@ async function updateStockAssets() {
         `${updatedCount} updated, ${errorCount} errors`,
     );
 
-    return { updatedCount, errorCount };
+    return { updatedCount, errorCount, updatedAssets };
   } catch (error) {
     console.error("[STOCK] Asset update failed:", error.stack || error);
 
@@ -376,6 +425,7 @@ async function updateEtfAssets() {
     const BATCH_SIZE = 10;
     let updatedCount = 0;
     let errorCount = missingSymbols;
+    const updatedAssets = [];
 
     for (let i = 0; i < symbols.length; i += BATCH_SIZE) {
       const batch = symbols.slice(i, i + BATCH_SIZE);
@@ -388,8 +438,9 @@ async function updateEtfAssets() {
         const result = await processEtfBatch(batch, etfsBySymbol);
 
         updatedCount += result.updatedCount;
-        errorCount += result.errorCount;
 
+        errorCount += result.errorCount;
+        updatedAssets.push(...(result.updatedAssets || []));
         console.log(
           `[ETF] Batch ${batchNumber}: ` +
             `${result.updatedCount} updated, ${result.errorCount} errors`,
@@ -425,6 +476,7 @@ async function updateEtfAssets() {
 async function processEtfBatch(symbols, etfsBySymbol) {
   let updatedCount = 0;
   let errorCount = 0;
+  const updatedAssets = [];
 
   const FMP_API_KEY = process.env.FMP_API_KEY;
   const FMP_BASE_URL = "https://financialmodelingprep.com/api/v3";
@@ -514,7 +566,13 @@ async function processEtfBatch(symbols, etfsBySymbol) {
           continue;
         }
 
+        // lastUpdated changes on each successful write.
         updatedCount++;
+
+        updatedAssets.push({
+          assetId: asset._id,
+          currentPrice: quote.price,
+        });
 
         console.log(`[ETF] Updated ${symbol}: $${quote.price}`);
       } catch (error) {
@@ -536,12 +594,18 @@ async function processEtfBatch(symbols, etfsBySymbol) {
     throw error;
   }
 
-  return { updatedCount, errorCount };
+  return {
+    updatedCount,
+    errorCount,
+    updatedAssets,
+  };
 }
 
 async function processStockBatch(symbols, stocksBySymbol) {
   let updatedCount = 0;
   let errorCount = 0;
+
+  const updatedAssets = [];
 
   const FMP_API_KEY = process.env.FMP_API_KEY;
   const FMP_BASE_URL = "https://financialmodelingprep.com/api/v3";
@@ -632,6 +696,11 @@ async function processStockBatch(symbols, stocksBySymbol) {
         // lastUpdated changes on each successful write.
         updatedCount++;
 
+        updatedAssets.push({
+          assetId: asset._id,
+          currentPrice: quote.price,
+        });
+
         console.log(`[STOCK] Updated ${symbol}: $${quote.price}`);
       } catch (error) {
         console.error(`[STOCK] DB update failed for ${symbol}:`, error.message);
@@ -648,12 +717,17 @@ async function processStockBatch(symbols, stocksBySymbol) {
     throw error;
   }
 
-  return { updatedCount, errorCount };
+  return {
+    updatedCount,
+    errorCount,
+    updatedAssets,
+  };
 }
 
 async function processCryptoBatch(apiIds, assetsByApiId, attempt = 0) {
   let updatedCount = 0;
   let errorCount = 0;
+  const updatedAssets = [];
 
   const MAX_RETRIES = 3;
 
@@ -734,13 +808,15 @@ async function processCryptoBatch(apiIds, assetsByApiId, attempt = 0) {
           continue;
         }
 
-        // modifiedCount can be zero when the values are unchanged.
-        // lastUpdated is set on every successful matched update.
+        // lastUpdated changes on each successful write.
         updatedCount++;
 
-        console.log(
-          `[CRYPTO] Updated ${asset.symbol}: $${cryptoData.current_price}`,
-        );
+        updatedAssets.push({
+          assetId: asset._id,
+          currentPrice: quote.price,
+        });
+
+        console.log(`[CRYPTO] Updated ${symbol}: $${quote.price}`);
       } catch (error) {
         console.error(`[CRYPTO] DB update failed for ${apiId}:`, error.message);
         errorCount++;
@@ -769,7 +845,11 @@ async function processCryptoBatch(apiIds, assetsByApiId, attempt = 0) {
     throw error;
   }
 
-  return { updatedCount, errorCount };
+  return {
+    updatedCount,
+    errorCount,
+    updatedAssets,
+  };
 }
 
 const isMarketOpen = () => {

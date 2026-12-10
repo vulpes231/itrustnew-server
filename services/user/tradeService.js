@@ -24,6 +24,10 @@ const {
   validateTradeIdentifiers,
 } = require("../../utils/trading/tradeValidation");
 
+const tradeBuyAccountingService = require("../trading/trades/tradeBuyAccountingService");
+const tradeBuyDataBuilder = require("../trading/trades/tradeBuyDataBuilder");
+const limitOrderService = require("./limitOrderService");
+
 async function buyAsset(userId, assetData) {
   if (!userId) {
     throw new CustomError("Bad credentials!", 400);
@@ -55,6 +59,47 @@ async function buyAsset(userId, assetData) {
     throw new CustomError("Bad request!", 400);
   }
 
+  const validExecutionTypes = [
+    "market",
+    "leverage",
+    "stoploss",
+    "takeprofit",
+    "limit",
+  ];
+
+  if (!validExecutionTypes.includes(executionType)) {
+    throw new CustomError("Invalid execution type!", 400);
+  }
+
+  const validateTarget = (value) =>
+    value != null &&
+    value !== "" &&
+    Number.isFinite(Number(value)) &&
+    Number(value) > 0;
+
+  if (executionType === "stoploss" && !validateTarget(sl)) {
+    throw new CustomError("A valid stop-loss price is required!", 400);
+  }
+
+  if (executionType === "takeprofit" && !validateTarget(tp)) {
+    throw new CustomError("A valid take-profit price is required!", 400);
+  }
+
+  if (executionType === "limit") {
+    if (
+      !validateTarget(entry) ||
+      !validateTarget(sl) ||
+      !validateTarget(tp) ||
+      typeof interval !== "string" ||
+      !interval.trim()
+    ) {
+      throw new CustomError(
+        "Limit orders require a valid entry, stop-loss, take-profit and interval!",
+        400,
+      );
+    }
+  }
+
   const session = await mongoose.startSession();
   session.startTransaction();
 
@@ -81,142 +126,85 @@ async function buyAsset(userId, assetData) {
       throw new CustomError(userWallet.lockedMessage, 403);
     }
 
-    const marginAmount = Number(amount);
-    const currentPrice = Number(asset.priceData?.current);
-    const parsedExtra = Number(baseExtra);
+    if (executionType === "limit") {
+      const result = await limitOrderService.place({
+        userId,
+        asset,
+        wallet: userWallet,
+        planId,
+        amount,
+        extra: baseExtra,
+        interval,
+        entry,
+        sl,
+        tp,
+        session,
+      });
 
-    if (!Number.isFinite(marginAmount) || marginAmount <= 0) {
-      throw new CustomError("Invalid trade amount!", 400);
+      await session.commitTransaction();
+
+      return {
+        success: true,
+        trade: result.order,
+        user,
+      };
     }
 
-    if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
-      throw new CustomError("Invalid asset price!", 400);
-    }
+    const buyExecution = tradeBuyAccountingService.calculateBuyExecution({
+      amount,
+      currentPrice: Number(asset.priceData?.current),
+      extra: baseExtra,
+      executionType,
+      leverage,
+    });
 
-    if (!Number.isFinite(parsedExtra) || parsedExtra < 0) {
-      throw new CustomError("Invalid bonus amount!", 400);
-    }
-
-    let plan = null;
-
-    if (planId) {
-      plan = await fetchPlanById(planId).session(session);
-
-      if (!plan) {
-        throw new CustomError("Plan not found!", 404);
-      }
-    }
-
-    const isLeveraged =
-      executionType === "leverage" || executionType === "stoploss";
-
-    let leverageMultiplier = 1;
-
-    if (isLeveraged) {
-      leverageMultiplier = Number(leverage ?? 1);
-
-      if (
-        !Number.isFinite(leverageMultiplier) ||
-        leverageMultiplier < 1 ||
-        leverageMultiplier > 10
-      ) {
-        throw new CustomError("Invalid leverage amount!", 400);
-      }
-    }
-
-    const principal = marginAmount;
-
-    const requestedExposure = principal * leverageMultiplier;
-
-    const quantity = Number((requestedExposure / currentPrice).toFixed(6));
-
-    if (!Number.isFinite(quantity) || quantity <= 0) {
-      throw new CustomError("Invalid trade quantity!", 400);
-    }
-
-    const positionCost = Number((quantity * currentPrice).toFixed(8));
-
-    const positionAmount = positionCost;
-
-    const marginDebt = Math.max(0, positionAmount - principal);
-
-    const leveragedExtra = Number(parsedExtra.toFixed(4) * leverageMultiplier);
+    const {
+      marginAmount,
+      currentPrice,
+      parsedExtra,
+      isLeveraged,
+      leverageMultiplier,
+      principal,
+      requestedExposure,
+      quantity,
+      positionCost,
+      positionAmount,
+      marginDebt,
+      leveragedExtra,
+    } = buyExecution;
 
     if (Number(userWallet.balance.available) < principal) {
       throw new CustomError("Insufficient funds!", 400);
     }
 
-    userWallet.balance.available =
-      Number(userWallet.balance.available) - principal;
+    tradeBuyAccountingService.debitWallet({
+      wallet: userWallet,
+      amount: principal,
+    });
 
     await userWallet.save({ session });
 
-    const tradeData = {
+    const tradeData = tradeBuyDataBuilder.build({
       userId,
-
-      asset: {
-        assetId: asset._id,
-        name: asset.name,
-        symbol: asset.symbol,
-        img: asset.imageUrl,
-      },
-
-      planId: plan?._id || null,
-      assetType: asset.type,
-      orderType: "buy",
-
-      wallet: {
-        id: userWallet._id,
-        name: userWallet.name,
-        slug: userWallet.slug,
-      },
-
-      execution: {
-        price: currentPrice,
-        quantity,
-
-        // User-funded capital.
-        amount: principal,
-
-        // Gross exposure at entry. Keep this as historical entry data.
-        positionAmount,
-
-        // Actual entry cost basis.
-        positionCost,
-
-        marginDebt,
-        interval: interval || null,
-        type: executionType,
-        leverage: leverageMultiplier,
-      },
-
-      performance: {
-        currentValue: Number((positionAmount + leveragedExtra).toFixed(4)),
-
-        currentBaseValue: positionAmount,
-
-        totalReturn: leveragedExtra,
-
-        totalReturnPercent: Number(
-          ((leveragedExtra / principal) * 100).toFixed(4),
-        ),
-
-        todayReturn: 0,
-        todayReturnPercent: 0,
-      },
-
-      extra: leveragedExtra,
-      // unleveragedExtra: parsedExtra,
-
-      targets: {
-        takeProfit: tp || null,
-        stopLoss: sl || null,
-        entryPoint: entry || null,
-        exitPoint: exit || null,
-      },
-
-      fullname: user.fullName,
-    };
+      asset,
+      planId,
+      userWallet,
+      currentPrice,
+      quantity,
+      principal,
+      positionAmount,
+      positionCost,
+      marginDebt,
+      interval,
+      executionType,
+      leverageMultiplier,
+      leveragedExtra,
+      tp,
+      sl,
+      entry,
+      exit,
+      user,
+    });
 
     const [createdTrade] = await Trade.create([tradeData], {
       session,
@@ -401,8 +389,6 @@ async function sellAsset(formData) {
       throw new CustomError("No buy trades found for this position", 404);
     }
 
-    // Reconstruct entry cost from historical trade information.
-    // Never use currentBaseValue as entry cost: it is market value.
     let tradeCostTotal = 0;
     let tradeQuantityTotal = 0;
 
@@ -910,6 +896,10 @@ const closeTrade = async ({ userId, tradeId }) => {
       .select("personalInfo contactInfo");
 
     const trade = await Trade.findById(tradeId).session(session);
+
+    // if (["limit", "stoploss", "takeprofit"].includes(trade.execution.type)) {
+    //   throw new CustomError("Cannot perform action!", 400);
+    // }
 
     if (trade.orderType !== "buy") {
       throw new CustomError("Only buy trades can be closed.", 400);
