@@ -25,10 +25,15 @@ class LimitOrderService {
     entry,
     sl,
     tp,
+    orderType = "buy",
     session,
   }) {
     const principal = Number(amount);
     const parsedExtra = Number(extra);
+
+    if (!["buy", "sell"].includes(orderType)) {
+      throw new CustomError("Invalid order type!", 400);
+    }
 
     if (!Number.isFinite(principal) || principal <= 0) {
       throw new CustomError("Invalid trade amount!", 400);
@@ -53,6 +58,22 @@ class LimitOrderService {
       !interval.trim()
     ) {
       throw new CustomError("Invalid limit order details!", 400);
+    }
+
+    if (orderType === "buy") {
+      if (stopLoss >= entryPoint || takeProfit <= entryPoint) {
+        throw new CustomError(
+          "Buy limit orders require stop-loss below entry and take-profit above entry!",
+          400,
+        );
+      }
+    } else {
+      if (stopLoss <= entryPoint || takeProfit >= entryPoint) {
+        throw new CustomError(
+          "Sell limit orders require stop-loss above entry and take-profit below entry!",
+          400,
+        );
+      }
     }
 
     // Atomically debit available balance.
@@ -107,7 +128,7 @@ class LimitOrderService {
       planId: planId || null,
       assetType: asset.type,
 
-      orderType: "buy",
+      orderType,
       executionType: "limit",
 
       amount: principal,
@@ -149,10 +170,19 @@ class LimitOrderService {
       {
         _id: orderId,
         "asset.assetId": assetId,
-        orderType: "buy",
         executionType: "limit",
         status: "pending",
-        "targets.entryPoint": { $gte: price },
+
+        $or: [
+          {
+            orderType: "buy",
+            "targets.entryPoint": { $gte: price },
+          },
+          {
+            orderType: "sell",
+            "targets.entryPoint": { $lte: price },
+          },
+        ],
       },
       {
         $set: {
@@ -176,12 +206,19 @@ class LimitOrderService {
 
     let query = Order.find({
       "asset.assetId": assetId,
-      orderType: "buy",
       executionType: "limit",
       status: "pending",
 
-      // Current price has reached or fallen below entry.
-      "targets.entryPoint": { $gte: price },
+      $or: [
+        {
+          orderType: "buy",
+          "targets.entryPoint": { $gte: price },
+        },
+        {
+          orderType: "sell",
+          "targets.entryPoint": { $lte: price },
+        },
+      ],
     }).sort({ createdAt: 1 });
 
     if (session) {
@@ -225,10 +262,19 @@ class LimitOrderService {
 
       const conditions = batch.map(([assetId, currentPrice]) => ({
         "asset.assetId": assetId,
-        orderType: "buy",
         executionType: "limit",
         status: "pending",
-        "targets.entryPoint": { $gte: currentPrice },
+
+        $or: [
+          {
+            orderType: "buy",
+            "targets.entryPoint": { $gte: currentPrice },
+          },
+          {
+            orderType: "sell",
+            "targets.entryPoint": { $lte: currentPrice },
+          },
+        ],
       }));
 
       const orders = await Order.find({
@@ -380,9 +426,12 @@ class LimitOrderService {
         };
       }
 
-      // If the market has already crossed the stop-loss,
-      // cancel the order and refund its reserved principal.
-      if (price <= Number(order.targets.stopLoss)) {
+      const stopLoss = Number(order.targets.stopLoss);
+
+      const stopLossTriggered =
+        order.orderType === "buy" ? price <= stopLoss : price >= stopLoss;
+
+      if (stopLossTriggered) {
         const result = await this.cancelAndRefund({
           order,
           session,
@@ -459,6 +508,7 @@ class LimitOrderService {
         entry: order.targets.entryPoint,
         exit: undefined,
         user,
+        positionSide: order.orderType === "sell" ? "short" : "long",
       });
 
       const [createdTrade] = await Trade.create([tradeData], {
@@ -475,6 +525,7 @@ class LimitOrderService {
         userId: createdTrade.userId,
         asset: createdTrade.asset,
         orderType: "buy",
+        positionSide: order.orderType === "sell" ? "short" : "long",
 
         execution: {
           ...createdExecution,
@@ -491,9 +542,12 @@ class LimitOrderService {
 
       await positionService.updatePosition(buyTradeForPosition, session);
 
+      const snapshotReason =
+        order.orderType === "sell" ? "trade_short_open" : "trade_buy";
+
       await portfolioService.createPortfolioSnapshot(
         createdTrade.userId,
-        "trade_buy",
+        snapshotReason,
         {
           tradeId: createdTrade._id,
           assetSymbol: createdTrade.asset.symbol,
@@ -503,7 +557,7 @@ class LimitOrderService {
 
       await walletSnapshotService.createWalletSnapshot(
         createdTrade.wallet.id,
-        "trade_buy",
+        snapshotReason,
         {
           tradeId: createdTrade._id,
           assetSymbol: createdTrade.asset.symbol,

@@ -19,7 +19,20 @@ class TradeBuyDataBuilder {
     entry,
     exit,
     user,
+    positionSide = "long",
   }) {
+    const isShort = positionSide === "short";
+
+    if (!["long", "short"].includes(positionSide)) {
+      throw new Error("Invalid position side!");
+    }
+
+    const initialBaseValue = isShort ? quantity * currentPrice : positionAmount;
+
+    const initialReturn = isShort
+      ? positionCost - initialBaseValue + leveragedExtra
+      : leveragedExtra;
+
     return {
       userId,
 
@@ -32,7 +45,8 @@ class TradeBuyDataBuilder {
 
       planId: planId || null,
       assetType: asset.type,
-      orderType: "buy",
+      orderType: isShort ? "sell" : "buy",
+      positionSide,
 
       wallet: {
         id: userWallet._id,
@@ -43,16 +57,9 @@ class TradeBuyDataBuilder {
       execution: {
         price: currentPrice,
         quantity,
-
-        // User-funded capital.
         amount: principal,
-
-        // Gross exposure at entry. Keep this as historical entry data.
         positionAmount,
-
-        // Actual entry cost basis.
         positionCost,
-
         marginDebt,
         interval: interval || null,
         type: executionType,
@@ -60,12 +67,12 @@ class TradeBuyDataBuilder {
       },
 
       performance: {
-        currentValue: Number((positionAmount + leveragedExtra).toFixed(4)),
-        currentBaseValue: positionAmount,
-        totalReturn: leveragedExtra,
+        currentValue: Number((initialBaseValue + leveragedExtra).toFixed(4)),
+        currentBaseValue: initialBaseValue,
+        totalReturn: initialReturn,
 
         totalReturnPercent: Number(
-          ((leveragedExtra / principal) * 100).toFixed(4),
+          ((initialReturn / principal) * 100).toFixed(4),
         ),
 
         todayReturn: 0,

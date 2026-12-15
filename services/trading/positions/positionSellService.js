@@ -116,6 +116,20 @@ class PositionSellService {
       ? 0
       : Math.max(0, oldExtra - extraClosed);
 
+    const remainingRatio = isFullClose ? 0 : 1 - quantityRatio;
+
+    const previousTodayMarketReturn = toNumber(
+      position.performance.todayMarketReturn,
+      0,
+    );
+
+    const previousTodayExtra = toNumber(position.performance.todayExtra, 0);
+
+    const remainingTodayMarketReturn =
+      previousTodayMarketReturn * remainingRatio;
+
+    const remainingTodayExtra = previousTodayExtra * remainingRatio;
+
     const remainingBaseValue = remainingQuantity * sellPrice;
 
     const realizedProfit = sellMarketValue - costClosed + extraClosed;
@@ -135,16 +149,38 @@ class PositionSellService {
     position.performance.currentValue = remainingBaseValue + remainingExtra;
 
     position.performance.extra = remainingExtra;
+    position.performance.todayMarketReturn = remainingTodayMarketReturn;
+
+    position.performance.todayExtra = remainingTodayExtra;
+
+    position.performance.todayReturn =
+      remainingTodayMarketReturn + remainingTodayExtra;
+
+    position.performance.todayReturnPercent =
+      remainingPrincipal > 0
+        ? (position.performance.todayReturn / remainingPrincipal) * 100
+        : 0;
 
     if (isFullClose) {
       position.status = "closed";
       position.closedAt = closedAt;
 
-      // Preserve realized P/L on the closed position.
-      position.performance.totalReturn = realizedProfit;
+      const cumulativeRealizedProfit = previousRealizedProfit + realizedProfit;
+
+      const cumulativeClosedPrincipal =
+        previousClosedPrincipal + principalClosed;
+
+      position.performance.totalReturn = cumulativeRealizedProfit;
 
       position.performance.totalReturnPercent =
-        principalClosed > 0 ? (realizedProfit / principalClosed) * 100 : 0;
+        cumulativeClosedPrincipal > 0
+          ? (cumulativeRealizedProfit / cumulativeClosedPrincipal) * 100
+          : 0;
+
+      position.performance.todayMarketReturn = 0;
+      position.performance.todayExtra = 0;
+      position.performance.todayReturn = 0;
+      position.performance.todayReturnPercent = 0;
     } else {
       position.performance.totalReturn =
         remainingBaseValue - remainingCost + remainingExtra;
@@ -158,6 +194,18 @@ class PositionSellService {
     if (!position.partialCloses) {
       position.partialCloses = [];
     }
+
+    const previousRealizedProfit =
+      position.partialCloses?.reduce(
+        (sum, item) => sum + (Number(item.profitLossClosed) || 0),
+        0,
+      ) || 0;
+
+    const previousClosedPrincipal =
+      position.partialCloses?.reduce(
+        (sum, item) => sum + (Number(item.principalClosed) || 0),
+        0,
+      ) || 0;
 
     position.partialCloses.push({
       percentClosed: Number(

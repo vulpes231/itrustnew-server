@@ -35,6 +35,8 @@ const portfolioSchema = new mongoose.Schema(
         "extra_bonus",
         "cron_update",
         "manual_adjustment",
+        "trade_short_open",
+        "trade_short_close",
       ],
       required: true,
     },

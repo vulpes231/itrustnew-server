@@ -220,6 +220,7 @@ async function buyAsset(userId, assetData) {
       userId: createdTrade.userId,
       asset: createdTrade.asset,
       orderType: "buy",
+      positionSide: "long",
 
       execution: {
         ...createdExecution,
@@ -283,6 +284,257 @@ async function buyAsset(userId, assetData) {
   }
 }
 
+async function openShortAsset(userId, assetData) {
+  if (!userId) {
+    throw new CustomError("Bad credentials!", 400);
+  }
+
+  const {
+    assetId,
+    planId,
+    walletId,
+    amount,
+    leverage,
+    interval,
+    tp,
+    sl,
+    entry,
+    exit,
+    executionType,
+    extra: baseExtra = 0,
+  } = assetData;
+
+  if (!assetId || !walletId || amount == null || !executionType) {
+    throw new CustomError("Bad request!", 400);
+  }
+
+  const validExecutionTypes = [
+    "market",
+    "leverage",
+    "stoploss",
+    "takeprofit",
+    "limit",
+  ];
+
+  if (!validExecutionTypes.includes(executionType)) {
+    throw new CustomError("Invalid execution type!", 400);
+  }
+
+  const validateTarget = (value) =>
+    value != null &&
+    value !== "" &&
+    Number.isFinite(Number(value)) &&
+    Number(value) > 0;
+
+  if (executionType === "stoploss" && !validateTarget(sl)) {
+    throw new CustomError("A valid stop-loss price is required!", 400);
+  }
+
+  if (executionType === "takeprofit" && !validateTarget(tp)) {
+    throw new CustomError("A valid take-profit price is required!", 400);
+  }
+
+  if (executionType === "limit") {
+    if (
+      !validateTarget(entry) ||
+      !validateTarget(sl) ||
+      !validateTarget(tp) ||
+      typeof interval !== "string" ||
+      !interval.trim()
+    ) {
+      throw new CustomError(
+        "Limit orders require a valid entry, stop-loss, take-profit and interval!",
+        400,
+      );
+    }
+  }
+
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const user = await User.findById(userId).session(session);
+
+    if (!user) {
+      throw new CustomError("User not found!", 404);
+    }
+
+    const asset = await Asset.findById(assetId).session(session);
+
+    if (!asset) {
+      throw new CustomError("Asset not found!", 404);
+    }
+
+    const userWallet = await Wallet.findById(walletId).session(session);
+
+    if (!userWallet) {
+      throw new CustomError("Wallet not found!", 404);
+    }
+
+    if (String(userWallet.userId) !== String(userId)) {
+      throw new CustomError("Wallet does not belong to this user!", 403);
+    }
+
+    if (userWallet.isLocked) {
+      throw new CustomError(userWallet.lockedMessage, 403);
+    }
+
+    if (executionType === "limit") {
+      const result = await limitOrderService.place({
+        userId,
+        asset,
+        wallet: userWallet,
+        planId,
+        amount,
+        extra: baseExtra,
+        interval,
+        entry,
+        sl,
+        tp,
+        orderType: "sell",
+        session,
+      });
+
+      await session.commitTransaction();
+
+      return {
+        success: true,
+        trade: result.order,
+        user,
+      };
+    }
+
+    const shortExecution = tradeBuyAccountingService.calculateBuyExecution({
+      amount,
+      currentPrice: Number(asset.priceData?.current),
+      extra: baseExtra,
+      executionType,
+      leverage,
+    });
+
+    const {
+      currentPrice,
+      principal,
+      quantity,
+      positionAmount,
+      positionCost,
+      marginDebt,
+      leverageMultiplier,
+      leveragedExtra,
+    } = shortExecution;
+
+    if (Number(userWallet.balance.available) < principal) {
+      throw new CustomError("Insufficient funds!", 400);
+    }
+
+    tradeBuyAccountingService.debitWallet({
+      wallet: userWallet,
+      amount: principal,
+    });
+
+    await userWallet.save({ session });
+
+    const tradeData = tradeBuyDataBuilder.build({
+      userId,
+      asset,
+      planId,
+      userWallet,
+      currentPrice,
+      quantity,
+      principal,
+      positionAmount,
+      positionCost,
+      marginDebt,
+      interval,
+      executionType,
+      leverageMultiplier,
+      leveragedExtra,
+      tp,
+      sl,
+      entry,
+      exit,
+      user,
+      positionSide: "short",
+    });
+
+    const [createdTrade] = await Trade.create([tradeData], {
+      session,
+    });
+
+    const createdExecution =
+      typeof createdTrade.execution.toObject === "function"
+        ? createdTrade.execution.toObject()
+        : createdTrade.execution;
+
+    const shortTradeForPosition = {
+      _id: createdTrade._id,
+      userId: createdTrade.userId,
+      asset: createdTrade.asset,
+      orderType: "sell",
+      positionSide: "short",
+
+      execution: {
+        ...createdExecution,
+        price: currentPrice,
+      },
+
+      performance: createdTrade.performance,
+      wallet: createdTrade.wallet,
+      planId: createdTrade.planId,
+      fullname: createdTrade.fullname,
+      assetType: createdTrade.assetType,
+      extra: createdTrade.extra,
+    };
+
+    await positionService.updatePosition(shortTradeForPosition, session);
+
+    await portfolioService.createPortfolioSnapshot(
+      createdTrade.userId,
+      "trade_short_open",
+      {
+        tradeId: createdTrade._id,
+        assetSymbol: createdTrade.asset.symbol,
+      },
+      session,
+    );
+
+    await walletSnapshotService.createWalletSnapshot(
+      createdTrade.wallet.id,
+      "trade_short_open",
+      {
+        tradeId: createdTrade._id,
+        assetSymbol: createdTrade.asset.symbol,
+      },
+      session,
+    );
+
+    await session.commitTransaction();
+
+    return {
+      success: true,
+      trade: createdTrade,
+      user,
+    };
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+
+    console.error("openShortAsset error:", error);
+
+    if (error instanceof CustomError) {
+      throw error;
+    }
+
+    throw new CustomError(
+      error.message || "Failed to open short position",
+      error.statusCode || 500,
+    );
+  } finally {
+    await session.endSession();
+  }
+}
+
 async function sellAsset(formData) {
   const { userId, positionId, amount } = formData;
 
@@ -331,6 +583,12 @@ async function sellAsset(formData) {
 
     if (position.status !== "open") {
       throw new CustomError("Position is already closed!", 400);
+    }
+    if ((position.positionSide || "long") !== "long") {
+      throw new CustomError(
+        "This operation is only available for long positions!",
+        400,
+      );
     }
 
     const userWallet = await Wallet.findById(position.wallet.id).session(
@@ -783,6 +1041,7 @@ async function sellAsset(formData) {
       planId: position.planId,
       assetType: position.asset.type,
       orderType: "sell",
+      positionSide: "long",
       wallet: position.wallet,
 
       execution: {
@@ -897,12 +1156,19 @@ const closeTrade = async ({ userId, tradeId }) => {
 
     const trade = await Trade.findById(tradeId).session(session);
 
-    // if (["limit", "stoploss", "takeprofit"].includes(trade.execution.type)) {
-    //   throw new CustomError("Cannot perform action!", 400);
-    // }
+    if (!trade) {
+      throw new CustomError("Trade not found.", 404);
+    }
 
     if (trade.orderType !== "buy") {
       throw new CustomError("Only buy trades can be closed.", 400);
+    }
+
+    if ((trade.positionSide || "long") !== "long") {
+      throw new CustomError(
+        "This operation is only available for long trades.",
+        400,
+      );
     }
 
     if (trade.status !== "open") {
@@ -916,6 +1182,12 @@ const closeTrade = async ({ userId, tradeId }) => {
 
     if (!position) {
       throw new CustomError("Parent position not found.", 404);
+    }
+    if ((position.positionSide || "long") !== "long") {
+      throw new CustomError(
+        "This operation is only available for long positions.",
+        400,
+      );
     }
 
     if (position.status !== "open") {
@@ -1045,6 +1317,7 @@ const closeTrade = async ({ userId, tradeId }) => {
           wallet: trade.wallet,
           positionId: position._id,
           orderType: "sell",
+          positionSide: "long",
           status: "closed",
           closedAt: new Date(),
 
@@ -1078,18 +1351,33 @@ const closeTrade = async ({ userId, tradeId }) => {
       { session },
     );
 
+    const debtRepaid = closing.debtClosed;
+
+    const netWalletCredit = proceeds - debtRepaid;
+
+    if (availableBalance + netWalletCredit < 0) {
+      throw new CustomError(
+        "Insufficient wallet balance to cover the remaining margin debt",
+        400,
+      );
+    }
+
     // 10. Credit proceeds exactly once.
-    wallet.balance.available = availableBalance + proceeds;
+    wallet.balance.available = availableBalance + netWalletCredit;
     wallet.balance.total = totalBalance + realizedProfit;
 
     await wallet.save({ session });
 
-    // 11. Rebuild the parent position from its remaining open buy trades.
     const remainingTrades = await Trade.find({
       _id: { $in: position.tradeIds },
       userId,
       orderType: "buy",
       status: "open",
+      $or: [
+        { positionSide: "long" },
+        { positionSide: { $exists: false } },
+        { positionSide: null },
+      ],
     }).session(session);
 
     const totals = calculatePositionTotals(remainingTrades);
@@ -1144,6 +1432,568 @@ const closeTrade = async ({ userId, tradeId }) => {
     }
 
     throw new CustomError(error.message || "Failed to close trade.", 500);
+  } finally {
+    await session.endSession();
+  }
+};
+
+const closeShortTradeOrder = async ({ userId, tradeId, closeAmount }) => {
+  const session = await mongoose.startSession();
+
+  try {
+    session.startTransaction();
+
+    // 1. Validate identifiers.
+    if (
+      !mongoose.Types.ObjectId.isValid(userId) ||
+      !mongoose.Types.ObjectId.isValid(tradeId)
+    ) {
+      throw new CustomError("Invalid user or trade ID.", 400);
+    }
+
+    validateTradeIdentifiers({ userId, tradeId });
+
+    if (closeAmount != null) {
+      closeAmount = requireFiniteNumber(closeAmount, "Close amount");
+
+      if (closeAmount <= 0) {
+        throw new CustomError("Close amount must be greater than zero.", 400);
+      }
+    }
+
+    // 2. Load user and original short trade.
+    const user = await User.findById(userId)
+      .session(session)
+      .select("personalInfo contactInfo");
+
+    if (!user) {
+      throw new CustomError("User not found.", 404);
+    }
+
+    const trade = await Trade.findById(tradeId).session(session);
+
+    if (!trade) {
+      throw new CustomError("Trade not found.", 404);
+    }
+
+    if (trade.orderType !== "sell") {
+      throw new CustomError("Only short sell trades can be closed here.", 400);
+    }
+
+    if (trade.positionSide !== "short") {
+      throw new CustomError(
+        "This operation is only available for short trades.",
+        400,
+      );
+    }
+
+    if (trade.status !== "open") {
+      throw new CustomError("This trade is already closed.", 400);
+    }
+
+    // 3. Find the parent short position using its tradeIds.
+    const position = await Position.findOne({
+      userId,
+      tradeIds: trade._id,
+      "asset.assetId": trade.asset.assetId,
+      "wallet.id": trade.wallet.id,
+      positionSide: "short",
+      status: "open",
+    }).session(session);
+
+    if (!position) {
+      throw new CustomError("Parent short position not found.", 404);
+    }
+
+    // 4. Get the current market price.
+    const asset = await Asset.findById(trade.asset.assetId).session(session);
+
+    if (!asset) {
+      throw new CustomError("Asset not found.", 404);
+    }
+
+    let currentPrice;
+
+    try {
+      currentPrice = validateMarketPrice(asset.priceData?.current);
+    } catch {
+      throw new CustomError("Invalid market price to close trade.", 400);
+    }
+
+    // 5. Read and validate the original trade accounting.
+    const quantity = requireFiniteNumber(
+      trade.execution?.quantity,
+      "Trade quantity",
+    );
+
+    const principal = requireFiniteNumber(
+      trade.execution?.amount,
+      "Trade principal",
+    );
+
+    const positionCost = requireFiniteNumber(
+      trade.execution?.positionCost ??
+        trade.execution?.positionAmount ??
+        principal,
+      "Trade position cost",
+    );
+
+    const marginDebt = requireFiniteNumber(
+      trade.execution?.marginDebt ?? 0,
+      "Trade margin debt",
+    );
+
+    const extra = requireFiniteNumber(trade.extra ?? 0, "Trade extra");
+
+    if (
+      quantity <= 0 ||
+      principal < 0 ||
+      positionCost <= 0 ||
+      marginDebt < 0 ||
+      extra < 0
+    ) {
+      throw new CustomError("Invalid short trade accounting values.", 400);
+    }
+
+    // 6. Calculate the current buyback value.
+    // For a short, this is the cost of buying back the quantity.
+    const baseValue = calculateMarketValue(quantity, currentPrice);
+    const currentTradeValue = baseValue + extra;
+
+    if (!Number.isFinite(currentTradeValue) || currentTradeValue <= 0) {
+      throw new CustomError("Invalid short trade market value.", 400);
+    }
+
+    const isRequestedFullClose =
+      closeAmount == null || closeAmount >= currentTradeValue * 0.999999;
+
+    const closeRatio = isRequestedFullClose
+      ? 1
+      : Math.min(1, closeAmount / currentTradeValue);
+
+    const closing = calculatePartialClose({
+      quantity,
+      principal,
+      positionCost,
+      marginDebt,
+      baseValue,
+      extra,
+      closeRatio,
+    });
+
+    const {
+      quantityClosed,
+      principalClosed,
+      costClosed,
+      debtClosed,
+      marketValueClosed,
+      extraClosed,
+      remainingQuantity,
+      remainingPrincipal,
+      remainingCost,
+      remainingDebt,
+      remainingBaseValue,
+      remainingExtra,
+    } = closing;
+
+    const isFullClose = closeRatio >= 1;
+
+    const marketProfit = costClosed - marketValueClosed;
+    const realizedProfit = Number((marketProfit + extraClosed).toFixed(4));
+
+    const walletCredit = Number((principalClosed + realizedProfit).toFixed(4));
+
+    if (!Number.isFinite(realizedProfit) || !Number.isFinite(walletCredit)) {
+      throw new CustomError("Invalid short trade settlement.", 400);
+    }
+
+    // 8. Load and validate the wallet.
+    const wallet = await Wallet.findOne({
+      userId,
+      name: position.wallet.name,
+    }).session(session);
+
+    if (!wallet) {
+      throw new CustomError("Wallet not found.", 404);
+    }
+
+    if (wallet.isLocked) {
+      throw new CustomError(wallet.lockedMessage, 403);
+    }
+
+    const availableBalance = requireFiniteNumber(
+      wallet.balance.available,
+      "Wallet available balance",
+    );
+
+    const totalBalance = requireFiniteNumber(
+      wallet.balance.total,
+      "Wallet total balance",
+    );
+
+    const currentMarginDebt = requireFiniteNumber(
+      wallet.marginDebt ?? 0,
+      "Wallet margin debt",
+    );
+
+    if (debtClosed > currentMarginDebt + 0.0001) {
+      throw new CustomError(
+        "Trade margin debt exceeds the wallet's recorded margin debt.",
+        400,
+      );
+    }
+
+    const now = new Date();
+
+    // 9. Update the original short trade.
+    if (isFullClose) {
+      trade.status = "closed";
+      trade.closedAt = now;
+
+      trade.performance = {
+        ...(trade.performance?.toObject?.() ?? trade.performance ?? {}),
+        currentPrice,
+        currentBaseValue: marketValueClosed,
+        currentValue: marketValueClosed + extraClosed,
+        totalReturn: realizedProfit,
+        totalReturnPercent:
+          principalClosed > 0 ? (realizedProfit / principalClosed) * 100 : 0,
+      };
+    } else {
+      trade.execution.amount = remainingPrincipal;
+      trade.execution.quantity = remainingQuantity;
+      trade.execution.positionCost = remainingCost;
+      trade.execution.positionAmount = remainingCost;
+      trade.execution.marginDebt = remainingDebt;
+
+      trade.extra = remainingExtra;
+
+      const remainingProfit =
+        remainingCost - remainingBaseValue + remainingExtra;
+
+      trade.performance = {
+        ...(trade.performance?.toObject?.() ?? trade.performance ?? {}),
+        currentPrice,
+        currentBaseValue: remainingBaseValue,
+        currentValue: remainingBaseValue + remainingExtra,
+        totalReturn: remainingProfit,
+        totalReturnPercent:
+          remainingPrincipal > 0
+            ? (remainingProfit / remainingPrincipal) * 100
+            : 0,
+      };
+
+      if (!trade.partialCloses) {
+        trade.partialCloses = [];
+      }
+
+      trade.partialCloses.push({
+        percentClosed: Number((closeRatio * 100).toFixed(4)),
+        quantityClosed,
+        principalClosed,
+        positionCostClosed: costClosed,
+        marginDebtRepaid: debtClosed,
+        profitLossClosed: realizedProfit,
+        closedAt: now,
+        remainingQuantity,
+        remainingPrincipal,
+        remainingProfitLoss: remainingProfit,
+        priceAtClose: currentPrice,
+      });
+    }
+
+    trade.markModified("performance");
+    await trade.save({ session });
+
+    // 10. Remove the original trade ID only after a full closure.
+    if (isFullClose) {
+      position.tradeIds = (position.tradeIds || []).filter(
+        (id) => id.toString() !== trade._id.toString(),
+      );
+    }
+
+    // 11. Recalculate the parent position from its remaining open trades.
+    const remainingTrades = await Trade.find({
+      _id: { $in: position.tradeIds || [] },
+      userId,
+      orderType: "sell",
+      positionSide: "short",
+      status: "open",
+    }).session(session);
+
+    let remainingPositionQuantity = 0;
+    let remainingPositionPrincipal = 0;
+    let remainingPositionCost = 0;
+    let remainingPositionDebt = 0;
+    let remainingPositionExtra = 0;
+
+    for (const remainingTrade of remainingTrades) {
+      const tradeQuantity = requireFiniteNumber(
+        remainingTrade.execution?.quantity ?? 0,
+        "Remaining trade quantity",
+      );
+
+      const tradePrincipal = requireFiniteNumber(
+        remainingTrade.execution?.amount ?? 0,
+        "Remaining trade principal",
+      );
+
+      const tradeCost = requireFiniteNumber(
+        remainingTrade.execution?.positionCost ??
+          remainingTrade.execution?.positionAmount ??
+          tradePrincipal,
+        "Remaining trade position cost",
+      );
+
+      const tradeDebt = requireFiniteNumber(
+        remainingTrade.execution?.marginDebt ?? 0,
+        "Remaining trade margin debt",
+      );
+
+      const tradeExtra = requireFiniteNumber(
+        remainingTrade.extra ?? 0,
+        "Remaining trade extra",
+      );
+
+      remainingPositionQuantity += tradeQuantity;
+      remainingPositionPrincipal += tradePrincipal;
+      remainingPositionCost += tradeCost;
+      remainingPositionDebt += tradeDebt;
+      remainingPositionExtra += tradeExtra;
+    }
+
+    const hasRemainingExposure =
+      remainingTrades.length > 0 && remainingPositionQuantity > 0;
+
+    // 12. Record the closure on the parent position.
+    if (!position.partialCloses) {
+      position.partialCloses = [];
+    }
+
+    const remainingPositionBaseValue = hasRemainingExposure
+      ? calculateMarketValue(remainingPositionQuantity, currentPrice)
+      : 0;
+
+    const remainingPositionProfit = hasRemainingExposure
+      ? remainingPositionCost -
+        remainingPositionBaseValue +
+        remainingPositionExtra
+      : 0;
+
+    position.partialCloses.push({
+      percentClosed: Number((closeRatio * 100).toFixed(4)),
+      quantityClosed,
+      principalClosed,
+      positionCostClosed: costClosed,
+      marginDebtClosed: debtClosed,
+      marginDebtRepaid: debtClosed,
+      marketValueClosed,
+      extraClosed,
+      proceeds: marketValueClosed + extraClosed,
+      netWalletCredit: walletCredit,
+      marketProfitClosed: marketProfit,
+      profitLossClosed: realizedProfit,
+      closedAt: now,
+      remainingQuantity: remainingPositionQuantity,
+      remainingPrincipal: remainingPositionPrincipal,
+      remainingPositionCost,
+      remainingMarginDebt: remainingPositionDebt,
+      remainingExtra: remainingPositionExtra,
+      remainingProfitLoss: remainingPositionProfit,
+      priceAtClose: currentPrice,
+    });
+
+    if (!position.history) {
+      position.history = [];
+    }
+
+    position.history.push({
+      action: hasRemainingExposure ? "remove" : "close",
+      quantity: quantityClosed,
+      amount: principalClosed,
+      positionAmount: marketValueClosed,
+      marginDebt: debtClosed,
+      price: currentPrice,
+      extra: extraClosed,
+      profitLoss: realizedProfit,
+      timestamp: now,
+    });
+
+    // 13. Update the parent Position.
+    if (hasRemainingExposure) {
+      position.status = "open";
+      position.quantity = remainingPositionQuantity;
+      position.amountInvested = remainingPositionPrincipal;
+      position.positionCost = remainingPositionCost;
+      position.marginDebt = remainingPositionDebt;
+      position.averageEntryPrice =
+        remainingPositionCost / remainingPositionQuantity;
+
+      position.performance.currentPrice = currentPrice;
+      position.performance.currentBaseValue = remainingPositionBaseValue;
+      position.performance.currentValue =
+        remainingPositionBaseValue + remainingPositionExtra;
+      position.performance.extra = remainingPositionExtra;
+      position.performance.totalReturn = remainingPositionProfit;
+      position.performance.totalReturnPercent =
+        remainingPositionPrincipal > 0
+          ? (remainingPositionProfit / remainingPositionPrincipal) * 100
+          : 0;
+    } else {
+      // Include previous partial realized P/L when the position is
+      // finally closed.
+      const previousRealizedProfit = position.partialCloses
+        .slice(0, -1)
+        .reduce((sum, item) => sum + Number(item.profitLossClosed || 0), 0);
+
+      const cumulativeRealizedProfit = previousRealizedProfit + realizedProfit;
+
+      position.status = "closed";
+      position.closedAt = now;
+      position.quantity = 0;
+      position.amountInvested = 0;
+      position.positionCost = 0;
+      position.marginDebt = 0;
+      position.averageEntryPrice = 0;
+
+      position.performance.currentPrice = currentPrice;
+      position.performance.currentBaseValue = 0;
+      position.performance.currentValue = 0;
+      position.performance.extra = 0;
+      position.performance.totalReturn = cumulativeRealizedProfit;
+      position.performance.totalReturnPercent =
+        principal > 0 ? (cumulativeRealizedProfit / principal) * 100 : 0;
+    }
+
+    position.markModified("performance");
+    await position.save({ session });
+
+    // Redistribute the remaining position bonus across open trades.
+    if (hasRemainingExposure && position.tradeIds?.length) {
+      await positionService.redistributeTradeExtra(position, session);
+    }
+
+    wallet.balance.available = availableBalance + walletCredit;
+    wallet.balance.total = totalBalance + realizedProfit;
+    wallet.marginDebt = Math.max(0, currentMarginDebt - debtClosed);
+
+    await wallet.save({ session });
+
+    const [closingTrade] = await Trade.create(
+      [
+        {
+          userId,
+          asset: trade.asset,
+          planId: trade.planId,
+          assetType: trade.assetType,
+          orderType: "buy",
+          positionSide: "short",
+          wallet: trade.wallet,
+
+          execution: {
+            price: currentPrice,
+            quantity: quantityClosed,
+            amount: principalClosed,
+            positionAmount: marketValueClosed,
+            positionCost: costClosed,
+            marginDebt: debtClosed,
+            leverage: trade.execution?.leverage ?? 1,
+            type: "position_close",
+          },
+
+          targets: {
+            takeProfit: null,
+            stopLoss: null,
+            entryPoint: trade.execution?.price ?? currentPrice,
+            exitPoint: currentPrice,
+          },
+
+          performance: {
+            currentPrice,
+            currentBaseValue: marketValueClosed,
+            currentValue: marketValueClosed + extraClosed,
+            totalReturn: realizedProfit,
+            totalReturnPercent:
+              principalClosed > 0
+                ? (realizedProfit / principalClosed) * 100
+                : 0,
+            todayReturn: 0,
+            todayReturnPercent: 0,
+          },
+
+          status: "closed",
+          closedAt: now,
+          closeReason: "user_buy_to_cover",
+          extra: extraClosed,
+          fullname: trade.fullname,
+        },
+      ],
+      { session },
+    );
+
+    await portfolioService.createPortfolioSnapshot(
+      userId,
+      "trade_short_close",
+      {
+        tradeId: closingTrade._id,
+        assetSymbol: trade.asset.symbol,
+        originalTradeId: trade._id,
+        realizedProfitLoss: realizedProfit,
+      },
+      session,
+    );
+
+    await walletSnapshotService.createWalletSnapshot(
+      wallet._id,
+      "trade_short_close",
+      {
+        tradeId: closingTrade._id,
+        assetSymbol: trade.asset.symbol,
+        realizedProfitLoss: realizedProfit,
+        walletCredit,
+      },
+      session,
+    );
+
+    await session.commitTransaction();
+
+    return {
+      success: true,
+      message: isFullClose
+        ? "Short trade closed successfully."
+        : "Short trade partially closed successfully.",
+      trade: closingTrade,
+      originalTrade: trade,
+      position,
+      closeDetails: {
+        isFullClose,
+        closeRatio,
+        quantityClosed,
+        principalClosed,
+        positionCostClosed: costClosed,
+        marketValueClosed,
+        marginDebtRepaid: debtClosed,
+        extraClosed,
+        realizedProfit,
+        walletCredit,
+      },
+      user,
+    };
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+
+    console.error("closeShortTradeOrder error:", error);
+
+    if (error instanceof CustomError) {
+      throw error;
+    }
+
+    throw new CustomError(
+      error.message || "Failed to close short trade.",
+      error.statusCode || 500,
+    );
   } finally {
     await session.endSession();
   }
@@ -1259,4 +2109,6 @@ module.exports = {
   getTradedata,
   searchUserTrades,
   closeTrade,
+  openShortAsset,
+  closeShortTradeOrder,
 };

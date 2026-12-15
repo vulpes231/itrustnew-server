@@ -20,6 +20,12 @@ const positionSchema = new Schema(
         required: true,
       },
     },
+    positionSide: {
+      type: String,
+      enum: ["long", "short"],
+      required: true,
+      default: "long",
+    },
 
     planId: {
       type: Schema.Types.ObjectId,
@@ -107,15 +113,31 @@ const positionSchema = new Schema(
       type: [
         {
           percentClosed: Number,
+
           quantityClosed: Number,
           principalClosed: Number,
           positionCostClosed: Number,
+          marginDebtClosed: Number,
+
+          marketValueClosed: Number,
+          extraClosed: Number,
+
+          proceeds: Number,
           marginDebtRepaid: Number,
+          netWalletCredit: Number,
+
+          marketProfitClosed: Number,
           profitLossClosed: Number,
+
           closedAt: Date,
+
           remainingQuantity: Number,
           remainingPrincipal: Number,
+          remainingPositionCost: Number,
+          remainingMarginDebt: Number,
+          remainingExtra: Number,
           remainingProfitLoss: Number,
+
           priceAtClose: Number,
         },
       ],
@@ -140,6 +162,9 @@ const positionSchema = new Schema(
           amount: Number,
           price: Number,
           timestamp: Date,
+          positionAmount: Number,
+          marginDebt: Number,
+          extra: Number,
         },
       ],
       default: [],

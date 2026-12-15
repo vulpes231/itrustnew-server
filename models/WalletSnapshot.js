@@ -69,6 +69,8 @@ const walletSnapshotSchema = new mongoose.Schema(
         "transfer_in",
         "cron_update",
         "manual_adjustment",
+        "trade_short_open",
+        "trade_short_close",
       ],
       required: true,
     },

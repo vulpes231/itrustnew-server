@@ -10,6 +10,9 @@ class PositionPerformanceService {
       throw new CustomError("Invalid current price!", 400);
     }
 
+    const positionSide = position.positionSide || "long";
+    const isShort = positionSide === "short";
+
     const quantity = Number(position.quantity ?? 0);
     const principal = Number(position.amountInvested ?? 0);
     const currentExtra = Number(position.performance?.extra ?? 0);
@@ -47,8 +50,11 @@ class PositionPerformanceService {
     const currentBaseValue = quantity * price;
     const currentValue = currentBaseValue + currentExtra;
 
-    // Debt is intentionally excluded from P/L.
-    const marketProfit = currentBaseValue - positionCost;
+    // Long profits when price rises; short profits when price falls.
+    const marketProfit = isShort
+      ? positionCost - currentBaseValue
+      : currentBaseValue - positionCost;
+
     const totalReturn = marketProfit + currentExtra;
 
     const totalReturnPercent =
@@ -62,12 +68,24 @@ class PositionPerformanceService {
       position.performance?.currentBaseValue ?? currentBaseValue,
     );
 
-    const todayReturn =
-      currentValue -
-      (Number.isFinite(previousValue) ? previousValue : currentValue);
+    const previousTotalReturn = Number(
+      position.performance?.totalReturn ?? totalReturn,
+    );
 
-    const todayReturnPercent =
-      previousValue > 0 ? (todayReturn / previousValue) * 100 : 0;
+    // For shorts, daily return follows the change in profit,
+    // not the change in the cost of buying back the position.
+    const todayReturn = isShort
+      ? totalReturn - previousTotalReturn
+      : currentValue -
+        (Number.isFinite(previousValue) ? previousValue : currentValue);
+
+    const todayReturnPercent = isShort
+      ? principal > 0
+        ? (todayReturn / principal) * 100
+        : 0
+      : previousValue > 0
+        ? (todayReturn / previousValue) * 100
+        : 0;
 
     if (!position.performance) {
       position.performance = {};
@@ -90,11 +108,14 @@ class PositionPerformanceService {
     position.performance.todayReturn = todayReturn;
     position.performance.todayReturnPercent = todayReturnPercent;
 
-    position.performance.todayMarketReturn =
-      currentBaseValue -
-      (Number.isFinite(previousBaseValue)
-        ? previousBaseValue
-        : currentBaseValue);
+    position.performance.todayMarketReturn = isShort
+      ? (Number.isFinite(previousBaseValue)
+          ? previousBaseValue
+          : currentBaseValue) - currentBaseValue
+      : currentBaseValue -
+        (Number.isFinite(previousBaseValue)
+          ? previousBaseValue
+          : currentBaseValue);
 
     await position.save(session ? { session } : {});
 

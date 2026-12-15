@@ -18,6 +18,7 @@ const {
 } = require("../../utils/trading/tradeValidation");
 
 const positionBuyService = require("../trading/positions/positionBuyService");
+const positionShortService = require("../trading/positions/positionShortService");
 const positionSellService = require("../trading/positions/positionSellService");
 const positionExtraService = require("../trading/positions/positionExtraService");
 const positionPerformanceService = require("../trading/positions/positionPerformanceService");
@@ -311,11 +312,26 @@ class PositionService {
   async updatePosition(trade, session = null) {
     const { userId, asset, orderType, wallet } = trade;
 
+    const positionSide = trade.positionSide || "long";
+
+    if (!["long", "short"].includes(positionSide)) {
+      throw new CustomError("Unsupported position side!", 400);
+    }
+
     const query = {
       userId,
       "asset.assetId": asset.assetId,
       "wallet.id": wallet.id,
       status: "open",
+      ...(positionSide === "short"
+        ? { positionSide: "short" }
+        : {
+            $or: [
+              { positionSide: "long" },
+              { positionSide: { $exists: false } },
+              { positionSide: null },
+            ],
+          }),
     };
 
     let positionQuery = Position.findOne(query);
@@ -328,14 +344,21 @@ class PositionService {
 
     const redistributeTradeExtra = this.redistributeTradeExtra.bind(this);
 
-    if (orderType === "buy") {
+    if (positionSide === "short" && orderType === "sell") {
+      position = await positionShortService.execute(
+        trade,
+        position,
+        session,
+        redistributeTradeExtra,
+      );
+    } else if (positionSide === "long" && orderType === "buy") {
       position = await positionBuyService.execute(
         trade,
         position,
         session,
         redistributeTradeExtra,
       );
-    } else if (orderType === "sell") {
+    } else if (positionSide === "long" && orderType === "sell") {
       position = await positionSellService.execute(
         trade,
         position,
@@ -343,7 +366,10 @@ class PositionService {
         redistributeTradeExtra,
       );
     } else {
-      throw new CustomError("Unsupported position order type!", 400);
+      throw new CustomError(
+        "Unsupported position order type and side combination!",
+        400,
+      );
     }
 
     return position;

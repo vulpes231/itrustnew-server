@@ -15,6 +15,12 @@ const tradeSchema = new Schema(
       symbol: String,
       img: String,
     },
+    positionSide: {
+      type: String,
+      enum: ["long", "short"],
+      required: true,
+      default: "long",
+    },
 
     legacyId: {
       type: String,

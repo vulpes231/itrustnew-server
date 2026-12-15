@@ -61,11 +61,13 @@ class ManagePositionService {
         throw new CustomError("Position not found.", 404);
       }
 
-      const userId = position.userId;
-
       if (position.status !== "open") {
         throw new CustomError("Position is not open.", 400);
       }
+
+      const positionSide = position.positionSide || "long";
+      const isShort = positionSide === "short";
+      const tradeOrderType = isShort ? "sell" : "buy";
 
       const asset = await Asset.findById(position.asset.assetId).session(
         session,
@@ -75,207 +77,207 @@ class ManagePositionService {
         throw new CustomError("Asset not found.", 404);
       }
 
-      let currentPrice;
+      const currentPrice = validateMarketPrice(asset.priceData?.current);
 
-      try {
-        currentPrice = validateMarketPrice(asset.priceData?.current);
-      } catch {
-        throw new CustomError(
-          "Invalid market price. Position cannot be liquidated.",
-          400,
-        );
-      }
+      // Include legacy long trades without an explicit positionSide.
+      const sideQuery = isShort
+        ? { positionSide: "short" }
+        : {
+            $or: [
+              { positionSide: "long" },
+              { positionSide: { $exists: false } },
+              { positionSide: null },
+            ],
+          };
 
       const openTrades = await Trade.find({
-        _id: { $in: position.tradeIds },
-        userId,
-        orderType: "buy",
+        _id: { $in: position.tradeIds || [] },
+        userId: position.userId,
+        "asset.assetId": position.asset.assetId,
+        "wallet.id": position.wallet.id,
+        orderType: tradeOrderType,
         status: "open",
+        ...sideQuery,
       }).session(session);
 
-      // No open trades: close position without wallet credit.
       if (!openTrades.length) {
-        position.status = "closed";
-        position.closedAt = new Date();
-
-        await position.save({ session });
-        await session.commitTransaction();
-
-        return {
-          success: true,
-          message: "Position closed successfully. No open trades to liquidate.",
-          data: {
-            positionId: position._id,
-            asset: position.asset,
-            walletId: position.wallet.id,
-            status: position.status,
-            closedTradeCount: 0,
-            closingPrice: currentPrice,
-            quantityClosed: 0,
-            proceeds: 0,
-            realizedProfit: 0,
-            totalReturnPercent: 0,
-          },
-        };
-      }
-
-      const quantity = requireFiniteNumber(
-        position.quantity,
-        "Position quantity",
-      );
-
-      // Fallback for positions without positionCost.
-      const positionCost = requireFiniteNumber(
-        position.positionCost ??
-          position.amountInvested ??
-          position.performance?.currentBaseValue,
-        "Position cost",
-      );
-
-      const principal = requireFiniteNumber(
-        position.amountInvested,
-        "Amount invested",
-      );
-
-      const marginDebt = requireFiniteNumber(
-        position.marginDebt ?? 0,
-        "Margin debt",
-      );
-
-      const extra = requireFiniteNumber(
-        position.performance?.extra ?? 0,
-        "Position extra",
-      );
-
-      if (
-        quantity <= 0 ||
-        positionCost < 0 ||
-        principal < 0 ||
-        marginDebt < 0 ||
-        extra < 0
-      ) {
-        throw new CustomError("Invalid position accounting values.", 400);
-      }
-
-      const currentBaseValue = calculateMarketValue(quantity, currentPrice);
-
-      // Gross liquidation value includes extra.
-      const proceeds = currentBaseValue + extra;
-
-      // Deduct outstanding margin debt before wallet credit.
-      const netProceeds = proceeds - marginDebt;
-
-      if (
-        !Number.isFinite(proceeds) ||
-        proceeds < 0 ||
-        !Number.isFinite(netProceeds) ||
-        netProceeds < 0
-      ) {
         throw new CustomError(
-          "Invalid liquidation value after margin debt.",
-          400,
+          "Position has no matching open trades. Reconcile its trade history before liquidation.",
+          409,
         );
       }
-
-      const realizedProfit = calculateRealizedProfit({
-        marketValue: currentBaseValue,
-        positionCost,
-        extra,
-      });
-
-      const totalReturnPercent = calculateReturnPercent({
-        profit: realizedProfit,
-        principal,
-      });
 
       const wallet = await Wallet.findById(position.wallet.id).session(session);
 
-      if (!wallet || String(wallet.userId) !== String(userId)) {
+      if (!wallet || String(wallet.userId) !== String(position.userId)) {
         throw new CustomError("Position wallet not found for this user.", 404);
       }
 
-      const availableBalance = requireFiniteNumber(
+      wallet.balance = wallet.balance || {};
+
+      const currentAvailable = requireFiniteNumber(
         wallet.balance.available,
         "Wallet available balance",
       );
 
-      const totalBalance = requireFiniteNumber(
+      const currentTotal = requireFiniteNumber(
         wallet.balance.total,
         "Wallet total balance",
       );
 
-      // Close every open buy trade.
+      const currentWalletDebt = requireFiniteNumber(
+        wallet.marginDebt ?? 0,
+        "Wallet margin debt",
+      );
+
+      let quantityClosed = 0;
+      let principalClosed = 0;
+      let positionCostClosed = 0;
+      let marginDebtRepaid = 0;
+      let baseValueClosed = 0;
+      let extraClosed = 0;
+      let settledCash = 0;
+      let realizedProfit = 0;
+
+      const closedAt = new Date();
+
+      // Close each individual trade using its own accounting values.
       for (const trade of openTrades) {
-        const tradeQuantity = requireFiniteNumber(
+        const quantity = requireFiniteNumber(
           trade.execution?.quantity,
           "Trade quantity",
         );
 
-        const tradePrincipal = requireFiniteNumber(
+        const principal = requireFiniteNumber(
           trade.execution?.amount,
           "Trade principal",
         );
 
-        const tradePositionCost = requireFiniteNumber(
+        const entryCost = requireFiniteNumber(
           trade.execution?.positionCost ??
             trade.execution?.positionAmount ??
             trade.execution?.amount,
           "Trade position cost",
         );
 
-        const tradeExtra = requireFiniteNumber(trade.extra ?? 0, "Trade extra");
-
-        const tradeBaseValue = calculateMarketValue(
-          tradeQuantity,
-          currentPrice,
+        const marginDebt = requireFiniteNumber(
+          trade.execution?.marginDebt ?? 0,
+          "Trade margin debt",
         );
 
-        const tradeProfit = calculateRealizedProfit({
-          marketValue: tradeBaseValue,
-          positionCost: tradePositionCost,
-          extra: tradeExtra,
-        });
+        const extra = requireFiniteNumber(trade.extra ?? 0, "Trade extra");
+
+        if (
+          quantity <= 0 ||
+          principal < 0 ||
+          entryCost < 0 ||
+          marginDebt < 0 ||
+          extra < 0
+        ) {
+          throw new CustomError(
+            `Invalid accounting values for trade ${trade._id}`,
+            400,
+          );
+        }
+
+        const currentBaseValue = calculateMarketValue(quantity, currentPrice);
+
+        const marketProfit = isShort
+          ? entryCost - currentBaseValue
+          : currentBaseValue - entryCost;
+
+        const tradeProfit = Number((marketProfit + extra).toFixed(4));
+
+        // Short opening debited principal only.
+        // Long closing returns market value less margin debt.
+        const tradeCashReturned = Number(
+          (isShort
+            ? principal + tradeProfit
+            : currentBaseValue + extra - marginDebt
+          ).toFixed(4),
+        );
+
+        if (
+          !Number.isFinite(tradeProfit) ||
+          !Number.isFinite(tradeCashReturned)
+        ) {
+          throw new CustomError(
+            `Invalid closing calculation for trade ${trade._id}`,
+            400,
+          );
+        }
+
+        const totalReturnPercent =
+          principal > 0
+            ? Number(((tradeProfit / principal) * 100).toFixed(4))
+            : 0;
 
         positionCloseAccountingService.applyFullTradeClose({
           trade,
           currentPrice,
-          tradeBaseValue,
-          tradeExtra,
+          tradeBaseValue: currentBaseValue,
+          tradeExtra: extra,
           tradeProfit,
-          totalReturnPercent: calculateReturnPercent({
-            profit: tradeProfit,
-            principal: tradePrincipal,
-          }),
-          closedAt: new Date(),
+          totalReturnPercent,
+          closedAt,
         });
 
         await trade.save({ session });
+
+        quantityClosed += quantity;
+        principalClosed += principal;
+        positionCostClosed += entryCost;
+        marginDebtRepaid += marginDebt;
+        baseValueClosed += currentBaseValue;
+        extraClosed += extra;
+        settledCash += tradeCashReturned;
+        realizedProfit += tradeProfit;
       }
+
+      settledCash = Number(settledCash.toFixed(4));
+      realizedProfit = Number(realizedProfit.toFixed(4));
+      marginDebtRepaid = Number(marginDebtRepaid.toFixed(4));
 
       const settlement =
         positionCloseAccountingService.calculateSettlementBalances({
-          currentAvailable: availableBalance,
-          currentTotal: totalBalance,
-          settledCash: netProceeds,
+          currentAvailable,
+          currentTotal,
+          settledCash,
           settledProfitLoss: realizedProfit,
+          currentMarginDebt: currentWalletDebt,
+          marginDebtRepaid,
+          isShort,
         });
 
       wallet.balance.available = settlement.available;
       wallet.balance.total = settlement.total;
 
-      wallet.markModified("balance");
+      if (settlement.marginDebt !== undefined) {
+        wallet.marginDebt = settlement.marginDebt;
+      }
 
+      wallet.markModified("balance");
       await wallet.save({ session });
+
+      const totalReturnPercent =
+        principalClosed > 0
+          ? Number(((realizedProfit / principalClosed) * 100).toFixed(4))
+          : 0;
 
       positionCloseAccountingService.applyFullyLiquidatedPositionState({
         position,
         currentPrice,
-        currentBaseValue,
-        extra,
+        currentBaseValue: baseValueClosed,
+        extra: extraClosed,
         realizedProfit,
         totalReturnPercent,
-        closedAt: new Date(),
+        closedAt,
       });
+
+      position.quantity = 0;
+      position.amountInvested = 0;
+      position.positionCost = 0;
+      position.marginDebt = 0;
 
       await position.save({ session });
 
@@ -287,14 +289,18 @@ class ManagePositionService {
         data: {
           positionId: position._id,
           asset: position.asset,
+          positionSide,
           walletId: position.wallet.id,
           status: position.status,
           closedTradeCount: openTrades.length,
           closingPrice: currentPrice,
-          quantityClosed: quantity,
-          proceeds,
-          marginDebt,
-          netProceeds,
+          quantityClosed,
+          principalClosed,
+          positionCostClosed,
+          baseValueClosed,
+          extraClosed,
+          marginDebtRepaid,
+          settledCash,
           realizedProfit,
           totalReturnPercent,
         },
@@ -312,7 +318,7 @@ class ManagePositionService {
 
       throw new CustomError(
         error.message || "Failed to liquidate position.",
-        500,
+        error.statusCode || 500,
       );
     } finally {
       await session.endSession();
@@ -346,6 +352,14 @@ class ManagePositionService {
       if (!position) {
         throw new CustomError("Position not found", 404);
       }
+
+      // Identify the position direction.
+      const positionSide = position.positionSide || "long";
+      const isShort = positionSide === "short";
+
+      // LONG positions contain buy trades.
+      // SHORT positions contain sell trades.
+      const tradeOrderType = isShort ? "sell" : "buy";
 
       if (position.status === "closed") {
         await session.abortTransaction();
@@ -384,18 +398,29 @@ class ManagePositionService {
         throw new CustomError("Invalid current asset price", 400);
       }
 
+      const sideQuery = isShort
+        ? { positionSide: "short" }
+        : {
+            $or: [
+              { positionSide: "long" },
+              { positionSide: { $exists: false } },
+              { positionSide: null },
+            ],
+          };
+
       const trades = await Trade.find({
         _id: { $in: position.tradeIds || [] },
         userId: position.userId,
         "asset.assetId": position.asset.assetId,
         "wallet.id": position.wallet.id,
-        orderType: "buy",
+        orderType: tradeOrderType,
         status: "open",
+        ...sideQuery,
       }).session(session);
 
       if (!trades.length) {
         throw new CustomError(
-          "Position has no open buy trades. Reconcile its trade history before closing.",
+          `Position has no open ${tradeOrderType} trades. Reconcile its trade history before closing.`,
           409,
         );
       }
@@ -415,7 +440,6 @@ class ManagePositionService {
       const now = new Date();
 
       const tradeCloseResults = [];
-
       const closedTradesIds = [];
 
       for (const trade of trades) {
@@ -528,6 +552,7 @@ class ManagePositionService {
 
       await position.save({ session });
 
+      // Build the closing transaction record.
       const sellTradeRecord =
         positionCloseAccountingService.buildSellTradeRecord({
           position,
@@ -548,11 +573,13 @@ class ManagePositionService {
       await session.commitTransaction();
       transactionCommitted = true;
 
+      const snapshotReason = isShort ? "trade_short_close" : "trade_sell";
+
       // Snapshot failures must not invalidate the committed close.
       try {
         await portfolioService.createPortfolioSnapshot(
           position.userId,
-          "trade_sell",
+          snapshotReason,
           {
             tradeId: sellTrade._id,
             positionId: position._id,
@@ -571,7 +598,7 @@ class ManagePositionService {
       try {
         await walletSnapshotService.createWalletSnapshot(
           position.wallet.id,
-          "trade_sell",
+          snapshotReason,
           {
             tradeId: sellTrade._id,
             positionId: position._id,

@@ -70,12 +70,16 @@ class PositionExtraService {
   }
 
   // Normal trading bonus redistribution.
+
   async redistributeTradeExtra(position, session = null) {
     if (!position.tradeIds?.length) return;
 
+    const isShort = position.positionSide === "short";
+    const orderType = isShort ? "sell" : "buy";
+
     let query = Trade.find({
       _id: { $in: position.tradeIds },
-      orderType: "buy",
+      orderType,
       status: "open",
     });
 
@@ -101,7 +105,9 @@ class PositionExtraService {
 
       const currentBaseValue = Number(trade.performance.currentBaseValue);
 
-      const entryCost = Number(trade.execution?.positionCost);
+      const entryCost = Number(
+        trade.execution?.positionCost ?? trade.execution?.positionAmount,
+      );
 
       if (
         !Number.isFinite(currentBaseValue) ||
@@ -115,19 +121,45 @@ class PositionExtraService {
         );
       }
 
+      const oldExtra = Number(trade.extra ?? 0);
+      const extraDifference = tradeExtra - oldExtra;
+
       trade.extra = tradeExtra;
 
       trade.performance.currentValue = Number(
         (currentBaseValue + tradeExtra).toFixed(4),
       );
 
-      const totalReturn = currentBaseValue - entryCost + tradeExtra;
+      const marketProfit = isShort
+        ? entryCost - currentBaseValue
+        : currentBaseValue - entryCost;
+
+      const totalReturn = marketProfit + tradeExtra;
 
       trade.performance.totalReturn = Number(totalReturn.toFixed(4));
 
       trade.performance.totalReturnPercent =
         tradeAmounts[i] > 0
           ? Number(((totalReturn / tradeAmounts[i]) * 100).toFixed(4))
+          : 0;
+
+      // Keep daily bonus performance consistent with redistribution.
+      trade.performance.todayExtra =
+        (Number(trade.performance.todayExtra) || 0) + extraDifference;
+
+      trade.performance.todayMarketReturn =
+        Number(trade.performance.todayMarketReturn) || 0;
+
+      trade.performance.todayReturn =
+        trade.performance.todayMarketReturn + trade.performance.todayExtra;
+
+      trade.performance.todayReturnPercent =
+        tradeAmounts[i] > 0
+          ? Number(
+              ((trade.performance.todayReturn / tradeAmounts[i]) * 100).toFixed(
+                4,
+              ),
+            )
           : 0;
 
       await trade.save(session ? { session } : {});
@@ -141,12 +173,15 @@ class PositionExtraService {
     currentPrice,
     session = null,
   ) {
+    const isShort = position.positionSide === "short";
+    const orderType = isShort ? "sell" : "buy";
+
     let query = Trade.find({
       _id: { $in: position.tradeIds || [] },
       userId: position.userId,
       "asset.assetId": position.asset.assetId,
       "wallet.id": position.wallet.id,
-      orderType: "buy",
+      orderType,
       status: "open",
     });
 
@@ -201,8 +236,11 @@ class PositionExtraService {
 
       trade.performance.currentValue = tradeBaseValue + newTradeExtra;
 
-      trade.performance.totalReturn =
-        tradeBaseValue - tradePositionCost + newTradeExtra;
+      const marketProfit = isShort
+        ? tradePositionCost - tradeBaseValue
+        : tradeBaseValue - tradePositionCost;
+
+      trade.performance.totalReturn = marketProfit + newTradeExtra;
 
       trade.performance.totalReturnPercent =
         tradeAmount > 0

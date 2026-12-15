@@ -88,17 +88,26 @@ class PositionCloseAccountingService {
 
     const tradeExtraClosed = round(tradeBonus - actualExtraRemaining);
 
-    const tradeCashReturned = round(
-      tradeBaseClosed - tradeDebtClosed + tradeExtraClosed,
-    );
+    const positionSide = trade.positionSide || "long";
+    const isShort = positionSide === "short";
 
-    const tradeRealizedProfit = round(
-      tradeBaseClosed - tradeCostClosed + tradeExtraClosed,
+    // Calculate realized P/L based on position direction.
+    const marketProfit = isShort
+      ? tradeCostClosed - tradeBaseClosed
+      : tradeBaseClosed - tradeCostClosed;
+
+    const tradeRealizedProfit = round(marketProfit + tradeExtraClosed);
+
+    // Calculate the amount returned to the wallet.
+    const tradeCashReturned = round(
+      isShort
+        ? tradePrincipalClosed + tradeRealizedProfit
+        : tradeBaseClosed - tradeDebtClosed + tradeExtraClosed,
     );
 
     if (
       !Number.isFinite(tradeCashReturned) ||
-      tradeCashReturned < -0.01 ||
+      (!isShort && tradeCashReturned < -0.01) ||
       !Number.isFinite(tradeRealizedProfit)
     ) {
       throw new CustomError(
@@ -178,7 +187,7 @@ class PositionCloseAccountingService {
 
     return {
       ...totals,
-      settledCash: round(Math.max(0, totals.cashReturned)),
+      settledCash: round(totals.cashReturned),
       settledProfitLoss: totals.realizedProfitLoss,
     };
   }
@@ -192,8 +201,11 @@ class PositionCloseAccountingService {
     todayMarketReturn,
     todayExtra,
     remainingRatio,
+    positionSide = "long",
     round,
   }) {
+    const isShort = positionSide === "short";
+
     const updatedTodayMarketReturn =
       (Number(todayMarketReturn) || 0) * remainingRatio;
 
@@ -201,8 +213,11 @@ class PositionCloseAccountingService {
 
     const updatedTodayReturn = updatedTodayMarketReturn + updatedTodayExtra;
 
-    const totalReturn =
-      remainingBaseValue - remainingPositionCost + remainingExtra;
+    const marketProfit = isShort
+      ? remainingPositionCost - remainingBaseValue
+      : remainingBaseValue - remainingPositionCost;
+
+    const totalReturn = marketProfit + remainingExtra;
 
     return {
       currentPrice,
@@ -279,12 +294,19 @@ class PositionCloseAccountingService {
     round,
     now,
   }) {
+    const positionSide = position.positionSide || "long";
+    const isShort = positionSide === "short";
+
     return {
       userId: position.userId,
       asset: position.asset,
+      positionSide,
       planId: position.planId,
       assetType: position.asset.type,
-      orderType: "sell",
+
+      // LONG closes with sell; SHORT closes with buy.
+      orderType: isShort ? "buy" : "sell",
+
       wallet: position.wallet,
 
       execution: {
@@ -333,12 +355,19 @@ class PositionCloseAccountingService {
     isAutoPlan,
     currentMarginDebt,
     marginDebtRepaid,
+    isShort = false,
   }) {
+    settledCash = Number(settledCash);
+    settledProfitLoss = Number(settledProfitLoss);
+
+    if (!Number.isFinite(settledCash) || !Number.isFinite(settledProfitLoss)) {
+      throw new CustomError("Invalid settlement amounts", 400);
+    }
     const available = (Number(currentAvailable) || 0) + settledCash;
 
     const total = (Number(currentTotal) || 0) + settledProfitLoss;
 
-    if (isAutoPlan && available < -0.01) {
+    if (isAutoPlan && !isShort && available < -0.01) {
       throw new CustomError(
         "Auto-plan does not have sufficient funds to settle this close",
         409,
@@ -455,6 +484,10 @@ class PositionCloseAccountingService {
       trade.performance.currentPrice = currentPrice;
       trade.performance.currentBaseValue = 0;
       trade.performance.currentValue = 0;
+      trade.performance.todayMarketReturn = 0;
+      trade.performance.todayExtra = 0;
+      trade.performance.todayReturn = 0;
+      trade.performance.todayReturnPercent = 0;
       trade.performance.totalReturn = tradeRealizedProfit;
       trade.performance.totalReturnPercent =
         tradePrincipal > 0
@@ -476,8 +509,14 @@ class PositionCloseAccountingService {
 
     trade.extra = actualExtraRemaining;
 
-    const remainingProfit =
-      actualBaseRemaining - actualCostRemaining + actualExtraRemaining;
+    const positionSide = trade.positionSide || "long";
+    const isShort = positionSide === "short";
+
+    const marketProfit = isShort
+      ? actualCostRemaining - actualBaseRemaining
+      : actualBaseRemaining - actualCostRemaining;
+
+    const remainingProfit = marketProfit + actualExtraRemaining;
 
     trade.performance.currentPrice = currentPrice;
     trade.performance.currentBaseValue = actualBaseRemaining;
@@ -551,6 +590,7 @@ class PositionCloseAccountingService {
       todayMarketReturn: position.performance.todayMarketReturn,
       todayExtra: position.performance.todayExtra,
       remainingRatio,
+      positionSide: position.positionSide || "long",
       round,
     });
 
@@ -619,6 +659,7 @@ class PositionCloseAccountingService {
         settledCash,
         settledProfitLoss,
         isAutoPlan: true,
+        isShort: position.positionSide === "short",
       });
 
       activePlan.balance.available = settlement.available;
@@ -638,6 +679,7 @@ class PositionCloseAccountingService {
       settledProfitLoss,
       currentMarginDebt: wallet.marginDebt,
       marginDebtRepaid,
+      isShort: position.positionSide === "short",
     });
 
     wallet.balance.available = settlement.available;

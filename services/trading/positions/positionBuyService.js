@@ -15,6 +15,8 @@ class PositionBuyService {
       extra,
     } = trade;
 
+    const positionSide = trade.positionSide || "long";
+
     const accounting = positionAccountingService;
 
     const toNumber = accounting.toNumber.bind(accounting);
@@ -58,6 +60,15 @@ class PositionBuyService {
     }
 
     if (position) {
+      if (position.positionSide === "short") {
+        throw new CustomError(
+          "Cannot add a long trade to a short position!",
+          400,
+        );
+      }
+
+      position.positionSide = "long";
+      // position.positionSide = positionSide;
       const existingAmount = toNumber(position.amountInvested, 0);
       const existingQuantity = toNumber(position.quantity, 0);
       const existingDebt = toNumber(position.marginDebt, 0);
@@ -115,6 +126,34 @@ class PositionBuyService {
           ? (position.performance.totalReturn / newTotalAmount) * 100
           : 0;
 
+      // Preserve daily performance when adding new exposure.
+      const previousTodayStartValue = toNumber(
+        position.performance.todayStartValue,
+        existingQuantity * tradePrice,
+      );
+
+      position.performance.todayStartValue =
+        previousTodayStartValue + tradeQuantity * tradePrice;
+
+      position.performance.todayMarketReturn = toNumber(
+        position.performance.todayMarketReturn,
+        0,
+      );
+
+      position.performance.todayExtra = toNumber(
+        position.performance.todayExtra,
+        0,
+      );
+
+      position.performance.todayReturn =
+        position.performance.todayMarketReturn +
+        position.performance.todayExtra;
+
+      position.performance.todayReturnPercent =
+        newTotalAmount > 0
+          ? (position.performance.todayReturn / newTotalAmount) * 100
+          : 0;
+
       if (!position.tradeIds) position.tradeIds = [];
 
       if (
@@ -145,7 +184,7 @@ class PositionBuyService {
 
       const positionData = {
         userId,
-
+        positionSide,
         asset: {
           assetId: asset.assetId,
           name: asset.name,

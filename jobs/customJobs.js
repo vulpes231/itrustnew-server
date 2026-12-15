@@ -1141,6 +1141,7 @@ const updateTradePerformance = async () => {
         "targets.takeProfit": 1,
         "targets.stopLoss": 1,
         orderType: 1,
+        positionSide: 1,
         extra: 1,
         "wallet.id": 1,
         createdAt: 1,
@@ -1245,6 +1246,8 @@ const updateTradePerformance = async () => {
 
       const currentPrice = assetData.current;
       const previousClose = assetData.previousClose;
+      const positionSide = trade.positionSide || "long";
+      const isShort = positionSide === "short";
 
       if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
         skipped.invalidPrice++;
@@ -1286,8 +1289,11 @@ const updateTradePerformance = async () => {
 
       const currentValue = currentBaseValue + extra;
 
-      // Market P/L + bonus. Debt is excluded from profit/loss.
-      const totalReturn = currentBaseValue - entryCost + extra;
+      const marketProfit = isShort
+        ? entryCost - currentBaseValue
+        : currentBaseValue - entryCost;
+
+      const totalReturn = marketProfit + extra;
 
       // User-funded principal is the return percentage denominator.
       const investedCapital = Number(trade.execution?.amount ?? 0);
@@ -1315,7 +1321,9 @@ const updateTradePerformance = async () => {
         todayStartValue = openedToday ? entryCost : currentBaseValue;
       }
 
-      const todayMarketReturn = currentBaseValue - todayStartValue;
+      const todayMarketReturn = isShort
+        ? todayStartValue - currentBaseValue
+        : currentBaseValue - todayStartValue;
 
       // Maintained by your existing bonus/update logic.
       const todayExtra = Number(trade.performance?.todayExtra ?? 0);
@@ -1455,6 +1463,7 @@ const updatePositionsPerformance = async () => {
         marginDebt: 1,
         performance: 1,
         createdAt: 1,
+        positionSide: 1,
       },
     ).lean();
 
@@ -1591,6 +1600,8 @@ const updatePositionsPerformance = async () => {
 
       const currentPrice = assetData.current;
       const previousClose = assetData.previousClose;
+      const positionSide = position.positionSide || "long";
+      const isShort = positionSide === "short";
 
       const quantity = Number(position.quantity);
       const amountInvested = Number(position.amountInvested);
@@ -1632,7 +1643,9 @@ const updatePositionsPerformance = async () => {
       const currentValue = currentBaseValue + extra;
 
       // Market P/L + bonus. Margin debt remains excluded.
-      const totalReturn = currentBaseValue - positionCost + extra;
+      const totalReturn = isShort
+        ? positionCost - currentBaseValue + extra
+        : currentBaseValue - positionCost + extra;
 
       const totalReturnPercent =
         amountInvested > 0 ? (totalReturn / amountInvested) * 100 : 0;
@@ -1678,7 +1691,9 @@ const updatePositionsPerformance = async () => {
         todayStartValue = openedToday ? positionCost : currentBaseValue;
       }
 
-      const todayMarketReturn = currentBaseValue - todayStartValue;
+      const todayMarketReturn = isShort
+        ? todayStartValue - currentBaseValue
+        : currentBaseValue - todayStartValue;
 
       const todayExtra = Number(position.performance?.todayExtra ?? 0);
 
@@ -1867,25 +1882,25 @@ async function closeTradesInBatch(tradesToClose, closeTime) {
     session.startTransaction();
 
     const results = [];
+    const portfolioRecords = [];
 
-    for (const {
-      trade,
-      currentValue,
-      currentBaseValue,
-      totalReturn,
-      totalReturnPercent,
-      closeReason,
-    } of tradesToClose) {
+    for (const { trade, currentBaseValue, closeReason } of tradesToClose) {
       try {
         const marketValue = Number(currentBaseValue);
         const bonus = Number(trade.extra ?? 0);
+
         const entryCost = Number(
           trade.execution?.positionCost ??
             trade.execution?.positionAmount ??
             trade.execution?.amount,
         );
+
         const marginDebt = Number(trade.execution?.marginDebt ?? 0);
         const quantity = Number(trade.execution?.quantity ?? 0);
+        const principal = Number(trade.execution?.amount ?? 0);
+
+        const positionSide = trade.positionSide || "long";
+        const isShort = positionSide === "short";
 
         if (
           !Number.isFinite(marketValue) ||
@@ -1895,36 +1910,33 @@ async function closeTradesInBatch(tradesToClose, closeTime) {
           !Number.isFinite(entryCost) ||
           entryCost < 0 ||
           !Number.isFinite(marginDebt) ||
-          marginDebt < 0
+          marginDebt < 0 ||
+          !Number.isFinite(quantity) ||
+          quantity <= 0 ||
+          !Number.isFinite(principal) ||
+          principal < 0
         ) {
           throw new Error(`Invalid closing values for trade ${trade._id}`);
         }
 
-        // Amount returned to the available wallet balance.
+        const currentPrice = marketValue / quantity;
+
+        const marketProfit = isShort
+          ? entryCost - marketValue
+          : marketValue - entryCost;
+
+        const realizedProfitLoss = Number((marketProfit + bonus).toFixed(4));
+
         const walletCredit = Number(
-          (marketValue + bonus - marginDebt).toFixed(4),
-        );
-
-        if (walletCredit < 0) {
-          throw new Error(
-            `Closing credit cannot be negative for trade ${trade._id}`,
-          );
-        }
-
-        // Principal was not deducted from totalBalance when buying,
-        // so only realized P&L changes totalBalance on closing.
-        const realizedProfitLoss = Number(
-          (marketValue - entryCost + bonus).toFixed(4),
+          (isShort
+            ? principal + realizedProfitLoss
+            : marketValue + bonus - marginDebt
+          ).toFixed(4),
         );
 
         const realizedProfitLossPercent =
-          Number(trade.execution?.amount) > 0
-            ? Number(
-                (
-                  (realizedProfitLoss / Number(trade.execution.amount)) *
-                  100
-                ).toFixed(4),
-              )
+          principal > 0
+            ? Number(((realizedProfitLoss / principal) * 100).toFixed(4))
             : 0;
 
         // Close only if the trade is still open.
@@ -1935,13 +1947,17 @@ async function closeTradesInBatch(tradesToClose, closeTime) {
               status: "closed",
               closedAt: closeTime,
               closeReason,
-              "targets.exitPoint": quantity > 0 ? marketValue / quantity : 0,
+              "targets.exitPoint": currentPrice,
               "performance.currentBaseValue": marketValue,
               "performance.currentValue": Number(
                 (marketValue + bonus).toFixed(4),
               ),
               "performance.totalReturn": realizedProfitLoss,
               "performance.totalReturnPercent": realizedProfitLossPercent,
+              "performance.todayMarketReturn": 0,
+              "performance.todayExtra": 0,
+              "performance.todayReturn": 0,
+              "performance.todayReturnPercent": 0,
             },
           },
           { session },
@@ -1953,29 +1969,57 @@ async function closeTradesInBatch(tradesToClose, closeTime) {
           );
         }
 
-        if (trade.wallet?.id) {
-          const walletResult = await Wallet.updateOne(
-            { _id: trade.wallet.id },
-            {
-              $inc: {
-                "balance.available": walletCredit,
-                "balance.totalBalance": realizedProfitLoss,
-              },
-            },
-            { session },
-          );
-
-          if (walletResult.matchedCount === 0) {
-            throw new Error(`Wallet not found for trade ${trade._id}`);
-          }
+        // Settle wallet balance and repay the trade's margin debt.
+        if (!trade.wallet?.id) {
+          throw new Error(`Wallet reference missing for trade ${trade._id}`);
         }
 
-        await recordTradeInPortfolio(
-          trade.userId,
+        const wallet = await Wallet.findById(trade.wallet.id).session(session);
+
+        if (!wallet) {
+          throw new Error(`Wallet not found for trade ${trade._id}`);
+        }
+
+        const walletDebt = Number(wallet.marginDebt ?? 0);
+
+        if (
+          !Number.isFinite(walletDebt) ||
+          walletDebt < 0 ||
+          walletDebt + 0.00000001 < marginDebt
+        ) {
+          throw new Error(
+            `Wallet margin debt is insufficient to repay trade ${trade._id}`,
+          );
+        }
+
+        if (!wallet.balance) {
+          wallet.balance = { available: 0, total: 0 };
+        }
+
+        wallet.balance.available =
+          Number(wallet.balance.available ?? 0) + walletCredit;
+
+        wallet.balance.total =
+          Number(wallet.balance.total ?? 0) + realizedProfitLoss;
+
+        wallet.marginDebt = Math.max(0, walletDebt - marginDebt);
+
+        await wallet.save({ session });
+
+        // Always reconcile the parent Position.
+        await reconcilePositionAfterTradeClose({
+          trade,
+          currentPrice,
           realizedProfitLoss,
-          `Trade closed (${closeReason}). Realized P/L: ${realizedProfitLoss}`,
-          // session,
-        );
+          closeTime,
+          session,
+        });
+
+        portfolioRecords.push({
+          userId: trade.userId,
+          pnl: realizedProfitLoss,
+          description: `Trade closed (${closeReason}). Realized P/L: ${realizedProfitLoss}`,
+        });
 
         results.push({
           success: true,
@@ -1993,9 +2037,21 @@ async function closeTradesInBatch(tradesToClose, closeTime) {
 
     await session.commitTransaction();
 
+    // Portfolio records are written after the trading transaction commits.
+    for (const record of portfolioRecords) {
+      await recordTradeInPortfolio(
+        record.userId,
+        record.pnl,
+        record.description,
+      );
+    }
+
     return results;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+
     console.error("closeTradesInBatch failed:", error);
     throw error;
   } finally {
@@ -2035,6 +2091,268 @@ async function recordTradeInPortfolio(userId, pnl, description) {
       );
     }
   }
+}
+
+async function reconcilePositionAfterTradeClose({
+  trade,
+  currentPrice,
+  realizedProfitLoss,
+  closeTime,
+  session,
+}) {
+  const positionSide = trade.positionSide || "long";
+  const isShort = positionSide === "short";
+
+  const sideQuery = isShort
+    ? { positionSide: "short" }
+    : {
+        $or: [
+          { positionSide: "long" },
+          { positionSide: { $exists: false } },
+          { positionSide: null },
+        ],
+      };
+
+  const position = await Position.findOne({
+    tradeIds: trade._id,
+    userId: trade.userId,
+    "asset.assetId": trade.asset?.assetId,
+    "wallet.id": trade.wallet?.id,
+    status: "open",
+    ...sideQuery,
+  }).session(session);
+
+  if (!position) {
+    throw new Error(
+      `No open ${positionSide} position found for trade ${trade._id}`,
+    );
+  }
+
+  const round8 = (value) => Number(Number(value).toFixed(8));
+  const EPSILON = 0.00000001;
+
+  const closedQuantity = Number(trade.execution?.quantity ?? 0);
+  const closedPrincipal = Number(trade.execution?.amount ?? 0);
+  const closedCost = Number(
+    trade.execution?.positionCost ??
+      trade.execution?.positionAmount ??
+      trade.execution?.amount,
+  );
+  const closedDebt = Number(trade.execution?.marginDebt ?? 0);
+  const closedExtra = Number(trade.extra ?? 0);
+
+  if (
+    !Number.isFinite(currentPrice) ||
+    currentPrice <= 0 ||
+    !Number.isFinite(closedQuantity) ||
+    closedQuantity <= 0 ||
+    !Number.isFinite(closedPrincipal) ||
+    closedPrincipal < 0 ||
+    !Number.isFinite(closedCost) ||
+    closedCost < 0 ||
+    !Number.isFinite(closedDebt) ||
+    closedDebt < 0 ||
+    !Number.isFinite(closedExtra) ||
+    closedExtra < 0 ||
+    !Number.isFinite(realizedProfitLoss)
+  ) {
+    throw new Error(`Invalid position reconciliation values for ${trade._id}`);
+  }
+
+  const remainingQuantity = round8(Number(position.quantity) - closedQuantity);
+
+  const remainingPrincipal = round8(
+    Number(position.amountInvested) - closedPrincipal,
+  );
+
+  const remainingCost = round8(Number(position.positionCost) - closedCost);
+
+  const remainingDebt = round8(Number(position.marginDebt ?? 0) - closedDebt);
+
+  const remainingExtra = round8(
+    Number(position.performance?.extra ?? 0) - closedExtra,
+  );
+
+  if (
+    remainingQuantity < -EPSILON ||
+    remainingPrincipal < -EPSILON ||
+    remainingCost < -EPSILON ||
+    remainingDebt < -EPSILON ||
+    remainingExtra < -EPSILON
+  ) {
+    throw new Error(
+      `Trade ${trade._id} exceeds the remaining position exposure`,
+    );
+  }
+
+  const safeQuantity = Math.max(0, remainingQuantity);
+  const safePrincipal = Math.max(0, remainingPrincipal);
+  const safeCost = Math.max(0, remainingCost);
+  const safeDebt = Math.max(0, remainingDebt);
+  const safeExtra = Math.max(0, remainingExtra);
+
+  position.tradeIds = (position.tradeIds || []).filter(
+    (id) => id.toString() !== trade._id.toString(),
+  );
+
+  // Check whether this position has any other open trades.
+  const remainingOpenTrades = await Trade.countDocuments({
+    _id: { $in: position.tradeIds || [] },
+    status: "open",
+  }).session(session);
+
+  if (remainingOpenTrades === 0 && safeQuantity > EPSILON) {
+    throw new Error(
+      `Position ${position._id} still has quantity but no open trades`,
+    );
+  }
+
+  if (remainingOpenTrades > 0 && safeQuantity <= EPSILON) {
+    throw new Error(
+      `Position ${position._id} has open trades but no remaining quantity`,
+    );
+  }
+
+  // Record this individual trade closure.
+  if (!Array.isArray(position.partialCloses)) {
+    position.partialCloses = [];
+  }
+
+  position.partialCloses.push({
+    quantityClosed: closedQuantity,
+    principalClosed: closedPrincipal,
+    positionCostClosed: closedCost,
+    marginDebtRepaid: closedDebt,
+    profitLossClosed: realizedProfitLoss,
+    closedAt: closeTime,
+  });
+
+  if (!Array.isArray(position.history)) {
+    position.history = [];
+  }
+
+  position.history.push({
+    action: "remove",
+    tradeId: trade._id,
+    quantity: closedQuantity,
+    amount: closedPrincipal,
+    price: currentPrice,
+    timestamp: closeTime,
+    positionAmount: closedCost,
+    marginDebt: closedDebt,
+    extra: closedExtra,
+  });
+
+  position.performance = position.performance ?? {};
+
+  if (remainingOpenTrades === 0) {
+    const previousClosedPrincipal = position.partialCloses
+      .slice(0, -1)
+      .reduce((sum, item) => sum + Number(item.principalClosed || 0), 0);
+
+    const totalPositionPrincipal =
+      Number(position.amountInvested || 0) + previousClosedPrincipal;
+
+    const cumulativeRealizedProfit = position.partialCloses.reduce(
+      (sum, item) => sum + Number(item.profitLossClosed || 0),
+      0,
+    );
+
+    // The final open trade has closed, so close the Position too.
+    position.status = "closed";
+    position.closedAt = closeTime;
+
+    position.quantity = 0;
+    position.amountInvested = 0;
+    position.positionCost = 0;
+    position.marginDebt = 0;
+
+    position.performance.currentPrice = currentPrice;
+    position.performance.currentBaseValue = 0;
+    position.performance.currentValue = 0;
+    position.performance.extra = 0;
+
+    position.performance.totalReturn = cumulativeRealizedProfit;
+
+    position.performance.totalReturnPercent =
+      totalPositionPrincipal > 0
+        ? Number(
+            ((cumulativeRealizedProfit / totalPositionPrincipal) * 100).toFixed(
+              4,
+            ),
+          )
+        : 0;
+
+    position.performance.todayMarketReturn = 0;
+    position.performance.todayExtra = 0;
+    position.performance.todayReturn = 0;
+    position.performance.todayReturnPercent = 0;
+  } else {
+    position.quantity = safeQuantity;
+    position.amountInvested = safePrincipal;
+    position.positionCost = safeCost;
+    position.marginDebt = safeDebt;
+
+    const remainingBaseValue = round8(safeQuantity * currentPrice);
+    const currentValue = round8(remainingBaseValue + safeExtra);
+
+    const marketProfit = isShort
+      ? safeCost - remainingBaseValue
+      : remainingBaseValue - safeCost;
+
+    const totalReturn = round8(marketProfit + safeExtra);
+
+    const previousTodayMarketReturn =
+      Number(position.performance.todayMarketReturn) || 0;
+
+    const previousTodayExtra = Number(position.performance.todayExtra) || 0;
+
+    const tradeTodayMarketReturn =
+      Number(trade.performance?.todayMarketReturn) || 0;
+
+    const tradeTodayExtra = Number(trade.performance?.todayExtra) || 0;
+
+    const todayMarketReturn = round8(
+      previousTodayMarketReturn - tradeTodayMarketReturn,
+    );
+
+    const todayExtra = round8(previousTodayExtra - tradeTodayExtra);
+
+    const todayReturn = round8(todayMarketReturn + todayExtra);
+
+    // Reconstruct the daily baseline for the remaining exposure.
+    const todayStartValue = isShort
+      ? remainingBaseValue + todayMarketReturn
+      : remainingBaseValue - todayMarketReturn;
+
+    position.performance.currentPrice = currentPrice;
+    position.performance.currentBaseValue = remainingBaseValue;
+    position.performance.currentValue = currentValue;
+    position.performance.extra = safeExtra;
+
+    position.performance.totalReturn = totalReturn;
+    position.performance.totalReturnPercent =
+      safePrincipal > 0
+        ? Number(((totalReturn / safePrincipal) * 100).toFixed(4))
+        : 0;
+
+    position.performance.todayStartValue = round8(Math.max(0, todayStartValue));
+
+    position.performance.todayMarketReturn = todayMarketReturn;
+    position.performance.todayExtra = todayExtra;
+    position.performance.todayReturn = todayReturn;
+
+    position.performance.todayReturnPercent =
+      safePrincipal > 0
+        ? Number(((todayReturn / safePrincipal) * 100).toFixed(4))
+        : 0;
+  }
+
+  position.markModified("performance");
+
+  await position.save({ session });
+
+  return position;
 }
 
 function delay(ms) {
