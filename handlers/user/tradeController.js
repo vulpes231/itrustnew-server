@@ -6,6 +6,8 @@ const {
   getTradedata,
   searchUserTrades,
   closeTrade,
+  openShortAsset,
+  closeShortPosition,
 } = require("../../services/user/tradeService");
 
 const openPosition = async (req, res, next) => {
@@ -36,11 +38,71 @@ const openPosition = async (req, res, next) => {
   }
 };
 
+const openShortPosition = async (req, res, next) => {
+  const userId = req.user.userId;
+  try {
+    const assetData = req.body;
+    const result = await openShortAsset(userId, assetData);
+
+    if (result.success && result.user.mailing.orderNotification) {
+      queueService
+        .sendToQueue("email_queue", {
+          type: "BUY_ORDER_EMAIL",
+          to: result.user.contactInfo.email,
+          templateData: {
+            trade: result.trade,
+            user: result.user,
+          },
+        })
+        .catch((err) => console.error("Failed to send trade email:", err));
+    }
+    res.status(201).json({
+      message: `${result.trade.asset.name} position opened`,
+      success: true,
+      data: null,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 const closePosition = async (req, res, next) => {
   const userId = req.user.userId;
   const { positionId, amount } = req.body;
   try {
     const result = await sellAsset({
+      userId,
+      positionId,
+      amount,
+    });
+
+    if (result.success && result.user.mailing.orderNotification) {
+      queueService
+        .sendToQueue("email_queue", {
+          type: "SELL_ORDER_EMAIL",
+          to: result.user.contactInfo.email,
+          templateData: {
+            trade: result.sellTrade,
+            user: result.user,
+          },
+        })
+        .catch((err) => console.error("Failed to send trade email:", err));
+    }
+    res.status(200).json({
+      message: `Trade position closed succesfully`,
+      success: true,
+      data: null,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const closeShortPositionOrder = async (req, res, next) => {
+  const userId = req.user.userId;
+  const { positionId, amount } = req.body;
+  try {
+    const result = await closeShortPosition({
       userId,
       positionId,
       amount,
@@ -164,4 +226,6 @@ module.exports = {
   getTradeInsight,
   searchTrades,
   closeSingleTrade,
+  openShortPosition,
+  closeShortPositionOrder,
 };

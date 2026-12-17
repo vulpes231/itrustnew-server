@@ -432,6 +432,10 @@ class PositionService {
         asset: position.asset,
         wallet: position.wallet,
         _id: position._id,
+
+        // Add this
+        positionSide: position.positionSide || "long",
+
         orderType: position.orderType,
         status: position.status,
         quantity: position.quantity,
