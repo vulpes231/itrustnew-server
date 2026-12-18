@@ -12,6 +12,7 @@ const {
   captureDailyTradePerformanceBaseline,
   closeExpiredPlans,
   runTierJob,
+  updateCurrency,
 } = require("./customJobs");
 
 const activeJobs = new Set();
@@ -86,6 +87,7 @@ function initCronJobs() {
 
   const schedules = {
     assetUpdate: process.env.CRON_ASSET_UPDATE || "*/5 * * * *",
+    currencyUpdate: process.env.CRON_CURRENCY_UPDATE || "*/50 * * * *",
 
     walletPerformance: process.env.CRON_WALLET_PERFORMANCE || "0 1 * * *",
 
@@ -153,6 +155,31 @@ function initCronJobs() {
   );
 
   activeJobs.add(expiredPlansJob);
+
+  // --------------------------------------------------
+  //CURRENCY UPDATE
+  // --------------------------------------------------
+
+  const currencyUpdateJob = cron.schedule(
+    schedules.currencyUpdate,
+    () =>
+      runWithLock("currencyUpdate", async () => {
+        console.log(
+          `[CRON] Starting currency update at ${new Date().toISOString()}`,
+        );
+
+        const result = await updateCurrency();
+
+        console.log("[CRON] Currency update completed:", result);
+
+        return result;
+      }),
+    {
+      scheduled: enableCrons,
+    },
+  );
+
+  activeJobs.add(currencyUpdateJob);
 
   // --------------------------------------------------
   // TIER JOB

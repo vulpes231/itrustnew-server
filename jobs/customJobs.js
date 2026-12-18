@@ -16,6 +16,7 @@ const VS_CURRENCY = "usd";
 const REQUEST_DELAY = 6500;
 const tierService = require("../services/user/tierService");
 const limitOrderService = require("../services/user/limitOrderService");
+const Currency = require("../models/Currency");
 
 async function runTierJob() {
   const startedAt = Date.now();
@@ -81,6 +82,98 @@ async function runTierJob() {
   });
 
   return stats;
+}
+
+async function updateCurrency() {
+  try {
+    console.log("[CURRENCY CRON] Starting currency synchronization");
+
+    // Fetch exchange rates with USD as base currency
+    const { data } = await axios.get(
+      "https://api.frankfurter.dev/v1/latest?base=USD",
+      { timeout: 15000 },
+    );
+
+    const rates = {
+      USD: 1,
+      ...data.rates,
+    };
+
+    // Fetch all supported currencies
+    const currencies = await Currency.find().lean();
+
+    if (!currencies.length) {
+      console.log("[CURRENCY CRON] No currencies found");
+      return;
+    }
+
+    const currencyOperations = [];
+    const userOperations = [];
+
+    for (const currency of currencies) {
+      const code = currency.symbol?.toUpperCase();
+      const rate = rates[code];
+
+      if (typeof rate !== "number" || !Number.isFinite(rate)) {
+        console.warn(`[CURRENCY CRON] Rate unavailable for ${code}`);
+        continue;
+      }
+
+      // Update currency collection
+      currencyOperations.push({
+        updateOne: {
+          filter: { _id: currency._id },
+          update: {
+            $set: {
+              rate,
+            },
+          },
+        },
+      });
+
+      // Update embedded currency information for users
+      userOperations.push({
+        updateMany: {
+          filter: {
+            "currency.id": {
+              $in: [currency._id, currency._id.toString()],
+            },
+          },
+          update: {
+            $set: {
+              "currency.name": currency.name,
+              "currency.symbol": currency.symbol,
+              "currency.sign": currency.sign,
+              "currency.rate": rate,
+            },
+          },
+        },
+      });
+    }
+
+    // Execute currency updates
+    if (currencyOperations.length) {
+      await Currency.bulkWrite(currencyOperations);
+    }
+
+    // Execute user currency updates
+    if (userOperations.length) {
+      await User.bulkWrite(userOperations);
+    }
+
+    console.log(
+      `[CURRENCY CRON] Successfully synchronized ${currencyOperations.length} currencies`,
+    );
+
+    return {
+      success: true,
+      updatedCurrencies: currencyOperations.length,
+    };
+  } catch (error) {
+    console.error("[CURRENCY CRON] Synchronization failed:", error.message);
+
+    throw error;
+  }
 }
 
 async function updateAssetsData() {
@@ -2550,4 +2643,5 @@ module.exports = {
   captureDailyTradePerformanceBaseline,
   closeExpiredPlans,
   runTierJob,
+  updateCurrency,
 };
