@@ -4,6 +4,7 @@ const { CustomError } = require("../../utils/utils");
 const bcrypt = require("bcryptjs");
 
 const userTierService = require("../user/tierService");
+const { getUserFinancialSummary } = require("../user/walletService");
 
 class AdminTierService {
   /**
@@ -324,6 +325,161 @@ class AdminTierService {
     return {
       success: true,
       tier: tierToUpdate,
+    };
+  }
+
+  /**
+   * Get a user's complete tier information.
+   */
+  async getUserTierInfo(userId) {
+    if (!userId) {
+      throw new CustomError("User ID required!", 400);
+    }
+
+    const user = await User.findById(userId).select(
+      "username email accountTier tiers",
+    );
+
+    if (!user) {
+      throw new CustomError("User not found!", 404);
+    }
+
+    // Get the user's actual financial balance.
+    const financialSummary = await getUserFinancialSummary(userId);
+
+    const totalBalance = Number(financialSummary.totalBalance) || 0;
+
+    // Get global tiers merged with user-specific overrides.
+    const effectiveTiers = await userTierService.getTiers(userId);
+
+    const currentTierNumber = Number(user.accountTier?.currentTier) || 0;
+
+    // Determine the tier the user's current balance qualifies for.
+    let eligibleTier = 0;
+
+    effectiveTiers.forEach((tier, index) => {
+      const threshold = Number(tier.threshold) || 0;
+
+      if (totalBalance >= threshold) {
+        eligibleTier = index + 1;
+      }
+    });
+
+    // Get the stored current tier.
+    const currentTier =
+      currentTierNumber > 0
+        ? effectiveTiers[currentTierNumber - 1] || null
+        : null;
+
+    // Get the tier the user currently qualifies for.
+    const qualifiedTier =
+      eligibleTier > 0 ? effectiveTiers[eligibleTier - 1] || null : null;
+
+    // Get the next tier after the stored current tier.
+    const nextTier = effectiveTiers[currentTierNumber] || null;
+
+    return {
+      success: true,
+
+      user: {
+        _id: user._id,
+        username: user.username,
+        email: user.email,
+      },
+
+      balance: {
+        totalBalance,
+        ...financialSummary,
+      },
+
+      tierInformation: {
+        currentTierNumber,
+        currentTier,
+
+        eligibleTierNumber: eligibleTier,
+        qualifiedTier,
+
+        nextTier,
+
+        isQualifiedForCurrentTier: currentTierNumber <= eligibleTier,
+
+        canUpgrade: eligibleTier > currentTierNumber,
+
+        requiresReset: currentTierNumber !== eligibleTier,
+      },
+
+      accountTier: {
+        currentTier: currentTierNumber,
+        isCodeActivated: user.accountTier?.isCodeActivated || false,
+        withdrawalCode: user.accountTier?.withdrawalCode || null,
+      },
+
+      // Includes all effective tiers with user overrides.
+      allTiers: effectiveTiers,
+    };
+  }
+
+  /**
+   * Reset a user's current tier to the tier
+   * their current balance qualifies for.
+   *
+   * Unlike updateTierProgress(), this allows downgrades.
+   */
+  async resetUserCurrentTier(userId) {
+    if (!userId) {
+      throw new CustomError("User ID required!", 400);
+    }
+
+    const user = await User.findById(userId).select("accountTier tiers");
+
+    if (!user) {
+      throw new CustomError("User not found!", 404);
+    }
+
+    // Get the actual financial balance.
+    const financialSummary = await getUserFinancialSummary(userId);
+
+    const totalBalance = Number(financialSummary.totalBalance) || 0;
+
+    // Get effective tiers, including user overrides.
+    const effectiveTiers = await userTierService.getTiers(userId);
+
+    // Determine the tier the balance qualifies for.
+    let eligibleTier = 0;
+
+    effectiveTiers.forEach((tier, index) => {
+      const threshold = Number(tier.threshold) || 0;
+
+      if (totalBalance >= threshold) {
+        eligibleTier = index + 1;
+      }
+    });
+
+    const previousTier = Number(user.accountTier?.currentTier) || 0;
+
+    // Ensure accountTier exists.
+    if (!user.accountTier) {
+      user.accountTier = {};
+    }
+
+    // Unlike normal progression, this explicitly allows downgrades.
+    user.accountTier.currentTier = eligibleTier;
+
+    await user.save();
+
+    return {
+      success: true,
+      message: "User tier successfully recalculated.",
+
+      previousTier,
+
+      currentTier: eligibleTier,
+
+      totalBalance,
+
+      qualifiedTier: eligibleTier > 0 ? effectiveTiers[eligibleTier - 1] : null,
+
+      changed: previousTier !== eligibleTier,
     };
   }
 }

@@ -30,14 +30,12 @@ class UserTierService {
       return {
         ...globalTier,
 
-        // User override only when > 0.
         threshold:
           userThreshold > 0 ? userThreshold : Number(globalTier.threshold),
 
         minDeposit:
           userMinDeposit > 0 ? userMinDeposit : Number(globalTier.minDeposit),
 
-        // Allow user-specific title/features when present.
         title: userTier?.title?.trim() ? userTier.title : globalTier.title,
 
         features:

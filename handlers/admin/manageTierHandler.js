@@ -66,10 +66,42 @@ const updateUserTierInfo = async (req, res, next) => {
   }
 };
 
+const getUserTierInfo = async (req, res, next) => {
+  try {
+    const result = await adminTierService.getUserTierInfo(req.params.userId);
+
+    res.status(200).json({
+      message: "Tier created successfully",
+      data: result,
+      success: result.success,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const resetUserCurrentTier = async (req, res, next) => {
+  try {
+    const result = await adminTierService.resetUserCurrentTier(
+      req.params.userId,
+    );
+
+    res.status(200).json({
+      message: "Tier reset successfully",
+      data: null,
+      success: true,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   updateTier,
   updateUserTierInfo,
   createTier,
   getTier,
   getAllTiers,
+  getUserTierInfo,
+  resetUserCurrentTier,
 };
